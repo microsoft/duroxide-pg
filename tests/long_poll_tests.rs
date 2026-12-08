@@ -97,12 +97,12 @@ impl Queue {
                 if let Some(delay) = delay {
                     // The worker enqueue API has no initial-delay parameter.
                     let now = Utc::now();
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "INSERT INTO {}.worker_queue \
                          (work_item, visible_at, created_at, instance_id, execution_id, activity_id) \
                          VALUES ($1, $2, $3, $4, 1, 1)",
                         fixture.schema
-                    ))
+                    )))
                     .bind(serde_json::to_string(&activity(instance, None, None)).unwrap())
                     .bind(now + chrono::Duration::from_std(delay).unwrap())
                     .bind(now)
@@ -324,10 +324,13 @@ impl Fixture {
         tokio::time::timeout(Duration::from_secs(5), pool.close())
             .await
             .expect("listener and refresh must release pooled connections");
-        sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
-            .execute(&self.control)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.control)
+        .await
+        .unwrap();
         self.control.close().await;
     }
 }
@@ -441,11 +444,11 @@ async fn expired_claims_wake_fetches_before_the_poll_timeout() {
             drop(owner.provider);
             pool.close().await;
             owner.control.close().await;
-            let before: (String, i64, i32) = sqlx::query_as(&format!(
+            let before: (String, i64, i32) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT lock_token, locked_until, attempt_count FROM {}.{}",
                 waiter.schema,
                 queue.table(),
-            ))
+            )))
             .fetch_one(&waiter.control)
             .await
             .unwrap();
@@ -461,11 +464,11 @@ async fn expired_claims_wake_fetches_before_the_poll_timeout() {
                 }
             })
             .await;
-            let after: (String, i64, i32) = sqlx::query_as(&format!(
+            let after: (String, i64, i32) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT lock_token, locked_until, attempt_count FROM {}.{}",
                 waiter.schema,
                 queue.table(),
-            ))
+            )))
             .fetch_one(&waiter.control)
             .await
             .unwrap();
@@ -528,10 +531,10 @@ async fn session_expiry_wakes_a_waiting_new_owner() {
         ),
     )
     .await;
-    let owner: String = sqlx::query_scalar(&format!(
+    let owner: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT worker_id FROM {}.sessions WHERE session_id = 'expiring-session'",
         fixture.schema,
-    ))
+    )))
     .fetch_one(&fixture.control)
     .await
     .unwrap();
@@ -723,10 +726,10 @@ async fn orchestration_claims_announce_only_expiry_but_acknowledgments_notify() 
         .await
         .unwrap()
         .unwrap();
-    let deadline: i64 = sqlx::query_scalar(&format!(
+    let deadline: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT locked_until FROM {}.instance_locks WHERE lock_token = $1",
         fixture.schema,
-    ))
+    )))
     .bind(&claim.token)
     .fetch_one(&fixture.control)
     .await
@@ -844,11 +847,11 @@ async fn refresh_recovers_ready_and_future_work_without_notifications() {
             config.notifier_poll_interval = Duration::from_millis(100);
             config.timer_grace_period = Duration::from_millis(20);
             let fixture = Fixture::new(config).await;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE {}.{} DISABLE TRIGGER USER",
                 fixture.schema,
                 queue.table()
-            ))
+            )))
             .execute(&fixture.control)
             .await
             .unwrap();
@@ -943,11 +946,11 @@ async fn notification_timestamp_does_not_round_before_submillisecond_visibility(
         .listen(&fixture.channel(Queue::Worker).await)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}.worker_queue (work_item, visible_at, created_at) \
          VALUES ($1, '2100-01-01 00:00:00.000001+00', now())",
         fixture.schema,
-    ))
+    )))
     .bind(serde_json::to_string(&activity("fractional", None, None)).unwrap())
     .execute(&fixture.control)
     .await
@@ -1259,14 +1262,17 @@ async fn public_style_cleanup_removes_notification_function() {
         .await
         .unwrap();
     if !pruning_exists {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION {pruning_function} RETURNS VOID LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$"
-        )).execute(&fixture.control).await.unwrap();
+        ))).execute(&fixture.control).await.unwrap();
     }
-    sqlx::query(&format!("SELECT {}.cleanup_schema()", fixture.schema))
-        .execute(&fixture.control)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {}.cleanup_schema()",
+        fixture.schema
+    )))
+    .execute(&fixture.control)
+    .await
+    .unwrap();
     let exists: bool = sqlx::query_scalar("SELECT to_regprocedure($1) IS NOT NULL")
         .bind(format!("{}.duroxide_notify_queue_work()", fixture.schema))
         .fetch_one(&fixture.control)
@@ -1293,14 +1299,14 @@ async fn notification_migration_preserves_an_application_function_with_the_old_g
         .await
         .unwrap();
     let schema = schema_name();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&control)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {schema}.notify_queue_work() RETURNS TRIGGER \
          LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'application-owned function'; END $$",
-    ))
+    )))
     .execute(&control)
     .await
     .unwrap();
@@ -1313,10 +1319,12 @@ async fn notification_migration_preserves_an_application_function_with_the_old_g
         .await
         .unwrap();
     Queue::Worker.ack(&fixture.provider, &claimed.token).await;
-    sqlx::query(&format!("SELECT {schema}.cleanup_schema()"))
-        .execute(&control)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {schema}.cleanup_schema()"
+    )))
+    .execute(&control)
+    .await
+    .unwrap();
     let definition: Option<String> =
         sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure($1)")
             .bind(format!("{schema}.notify_queue_work()"))
@@ -1366,9 +1374,9 @@ async fn adv_blocked_timer_scans_do_not_accumulate_server_backends() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let backends_before = count_backends(admin.clone()).await;
     let mut locker = admin.begin().await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {schema}.worker_queue IN ACCESS EXCLUSIVE MODE"
-    ))
+    )))
     .execute(&mut *locker)
     .await
     .unwrap();
@@ -1399,10 +1407,10 @@ async fn a_blocked_timer_refresh_does_not_block_notifications() {
     config.notifier_poll_interval = Duration::from_millis(50);
     let fixture = Fixture::new(config).await;
     let mut blocker = fixture.control.begin().await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {}.orchestrator_queue IN ACCESS EXCLUSIVE MODE",
         fixture.schema,
-    ))
+    )))
     .execute(&mut *blocker)
     .await
     .unwrap();
@@ -1424,10 +1432,10 @@ async fn cancelling_a_blocked_refresh_does_not_strand_a_pool_connection() {
         config.notifier_poll_interval = Duration::from_millis(50);
         let fixture = Fixture::new(config).await;
         let mut blocker = fixture.control.begin().await.unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "LOCK TABLE {}.orchestrator_queue IN ACCESS EXCLUSIVE MODE",
             fixture.schema,
-        ))
+        )))
         .execute(&mut *blocker)
         .await
         .unwrap();
@@ -1456,7 +1464,7 @@ async fn cancelling_a_blocked_refresh_does_not_strand_a_pool_connection() {
         blocker.rollback().await.unwrap();
         drop(provider);
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&control)
             .await
             .unwrap();
@@ -1533,10 +1541,10 @@ async fn notification_installation_and_activation_follow_writer_lock_order() {
             .execute(&mut *blocker)
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "LOCK TABLE {}.worker_queue IN ROW EXCLUSIVE MODE",
             fixture.schema,
-        ))
+        )))
         .execute(&mut *blocker)
         .await
         .unwrap();
@@ -1553,10 +1561,12 @@ async fn notification_installation_and_activation_follow_writer_lock_order() {
                     .await
                     .unwrap();
                 let mut tx = pool.begin().await.unwrap();
-                sqlx::query(&format!("SET LOCAL search_path TO {schema}, pg_temp"))
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SET LOCAL search_path TO {schema}, pg_temp"
+                )))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
                 sqlx::raw_sql(include_str!(
                     "../migrations/0030_add_long_poll_notifications.sql"
                 ))
@@ -1598,10 +1608,10 @@ async fn notification_installation_and_activation_follow_writer_lock_order() {
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let writer_lock = sqlx::query(&format!(
+            let writer_lock = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "LOCK TABLE {}.orchestrator_queue IN ROW EXCLUSIVE MODE",
                 fixture.schema,
-            ))
+            )))
             .execute(&mut *blocker)
             .await;
             blocker.rollback().await.unwrap();
@@ -1631,10 +1641,10 @@ async fn activation_releases_worker_lock_before_retrying_reverse_order_contentio
         .execute(&mut *blocker)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {}.orchestrator_queue IN ROW EXCLUSIVE MODE",
         fixture.schema,
-    ))
+    )))
     .execute(&mut *blocker)
     .await
     .unwrap();
@@ -1665,10 +1675,10 @@ async fn activation_releases_worker_lock_before_retrying_reverse_order_contentio
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let writer_lock = sqlx::query(&format!(
+    let writer_lock = sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {}.worker_queue IN ROW EXCLUSIVE MODE",
         fixture.schema,
-    ))
+    )))
     .execute(&mut *blocker)
     .await;
     blocker.rollback().await.unwrap();
@@ -1737,11 +1747,11 @@ async fn upgrading_pre_notification_schema_preserves_work_and_defaults_to_disabl
     let schema = schema_name();
     harness::migrate_through(&control, &schema, 29).await;
     let payload = serde_json::to_string(&activity("retained", None, None)).unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}.worker_queue \
          (work_item, visible_at, created_at, instance_id, execution_id, activity_id) \
          VALUES ($1, now(), now(), 'retained', 1, 1)",
-    ))
+    )))
     .bind(&payload)
     .execute(&control)
     .await
@@ -1758,11 +1768,12 @@ async fn upgrading_pre_notification_schema_preserves_work_and_defaults_to_disabl
     .await
     .unwrap();
     assert_eq!(active, 0);
-    let retained: String =
-        sqlx::query_scalar(&format!("SELECT work_item FROM {schema}.worker_queue"))
-            .fetch_one(&control)
-            .await
-            .unwrap();
+    let retained: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT work_item FROM {schema}.worker_queue"
+    )))
+    .fetch_one(&control)
+    .await
+    .unwrap();
     assert_eq!(retained, payload);
     let fetched = provider
         .fetch_work_item(LOCK, Duration::ZERO, None, &TagFilter::Any)
@@ -1803,15 +1814,18 @@ async fn two_phase_commit_is_preserved_until_explicit_notification_activation() 
             .execute(&mut *connection)
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {}.worker_queue(work_item, visible_at, created_at) VALUES ($1, now(), now())",
             fixture.schema,
-        ))
+        )))
         .bind(serde_json::to_string(&activity("prepared", None, None)).unwrap())
         .execute(&mut *connection).await.unwrap();
-        let prepared = sqlx::query(&format!("PREPARE TRANSACTION '{}'", fixture.schema))
-            .execute(&mut *connection)
-            .await;
+        let prepared = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PREPARE TRANSACTION '{}'",
+            fixture.schema
+        )))
+        .execute(&mut *connection)
+        .await;
         if enabled {
             assert!(prepared.unwrap_err().to_string().contains("NOTIFY"));
             sqlx::query("ROLLBACK")
@@ -1820,10 +1834,13 @@ async fn two_phase_commit_is_preserved_until_explicit_notification_activation() 
                 .unwrap();
         } else {
             prepared.expect("short-polling-only schemas must still support two-phase commit");
-            sqlx::query(&format!("ROLLBACK PREPARED '{}'", fixture.schema))
-                .execute(&mut *connection)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ROLLBACK PREPARED '{}'",
+                fixture.schema
+            )))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
         }
     }
     drop(connection);

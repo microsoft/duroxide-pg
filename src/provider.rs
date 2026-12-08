@@ -11,7 +11,7 @@ use duroxide::providers::{
 };
 use duroxide::{Event, EventKind, SystemStats};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{postgres::PgPoolOptions, Error as SqlxError, PgPool};
+use sqlx::{postgres::PgPoolOptions, AssertSqlSafe, Error as SqlxError, PgPool};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -297,7 +297,7 @@ pub enum ConnectionConfig {
 /// quoting every interpolation site and validating that the input does not
 /// contain a closing quote — strictly less safe than refusing surprising
 /// names up front.
-fn validate_schema_name(schema_name: &str) -> Result<()> {
+pub(crate) fn validate_schema_name(schema_name: &str) -> Result<()> {
     let mut chars = schema_name.chars();
     let Some(first) = chars.next() else {
         anyhow::bail!("Invalid schema_name '': must match [A-Za-z_][A-Za-z0-9_]*");
@@ -697,17 +697,20 @@ impl PostgresProvider {
         for attempt in 0..=MAX_RETRIES {
             let cleanup_result = async {
                 // Call the stored procedure to drop all tables
-                sqlx::query(&format!("SELECT {}.cleanup_schema()", self.schema_name))
-                    .execute(&*self.pool)
-                    .await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "SELECT {}.cleanup_schema()",
+                    self.schema_name
+                )))
+                .execute(&*self.pool)
+                .await?;
 
                 // SAFETY: Never drop the "public" schema - it's a PostgreSQL system schema
                 // Only drop custom schemas created for testing
                 if self.schema_name != "public" {
-                    sqlx::query(&format!(
+                    sqlx::query(AssertSqlSafe(format!(
                         "DROP SCHEMA IF EXISTS {} CASCADE",
                         self.schema_name
-                    ))
+                    )))
                     .execute(&*self.pool)
                     .await?;
                 } else {
@@ -1047,10 +1050,10 @@ impl PostgresProvider {
                     serde_json::Value,
                 )>,
                 SqlxError,
-            > = sqlx::query_as(&format!(
+            > = sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {}.fetch_orchestration_item($1, $2, $3, $4)",
                 self.schema_name
-            ))
+            )))
             .bind(now_ms)
             .bind(lock_timeout_ms)
             .bind(min_packed)
@@ -1247,10 +1250,10 @@ impl PostgresProvider {
         // Convert TagFilter to SQL parameters
         let (tag_mode, tag_names) = Self::tag_filter_to_sql(tag_filter);
 
-        let row = match sqlx::query_as::<_, (String, String, i32)>(&format!(
+        let row = match sqlx::query_as::<_, (String, String, i32)>(AssertSqlSafe(format!(
             "SELECT * FROM {}.fetch_work_item($1, $2, $3, $4, $5, $6)",
             self.schema_name
-        ))
+        )))
         .bind(Self::now_millis())
         .bind(lock_timeout_ms)
         .bind(owner_id)
@@ -1477,10 +1480,10 @@ impl Provider for PostgresProvider {
 
         for attempt in 0..=MAX_RETRIES {
             let now_ms = Self::now_millis();
-            let result = sqlx::query(&format!(
+            let result = sqlx::query(AssertSqlSafe(format!(
                 "SELECT {}.ack_orchestration_item($1, $2, $3, $4, $5, $6, $7, $8)",
                 self.schema_name
-            ))
+            )))
             .bind(lock_token)
             .bind(now_ms)
             .bind(execution_id as i64)
@@ -1559,10 +1562,10 @@ impl Provider for PostgresProvider {
         let now_ms = Self::now_millis();
         let delay_param: Option<i64> = delay.map(|d| d.as_millis() as i64);
 
-        let instance_id = match sqlx::query_scalar::<_, String>(&format!(
+        let instance_id = match sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
             "SELECT {}.abandon_orchestration_item($1, $2, $3, $4)",
             self.schema_name
-        ))
+        )))
         .bind(lock_token)
         .bind(now_ms)
         .bind(delay_param)
@@ -1606,10 +1609,10 @@ impl Provider for PostgresProvider {
 
     #[instrument(skip(self), fields(instance = %instance), target = "duroxide::providers::postgres")]
     async fn read(&self, instance: &str) -> Result<Vec<Event>, ProviderError> {
-        let event_data_rows: Vec<String> = sqlx::query_scalar(&format!(
+        let event_data_rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT out_event_data FROM {}.fetch_history($1)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .fetch_all(&*self.pool)
         .await
@@ -1676,10 +1679,10 @@ impl Provider for PostgresProvider {
 
         let events_json = serde_json::Value::Array(events_payload);
 
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "SELECT {}.append_history($1, $2, $3)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .bind(execution_id as i64)
         .bind(events_json)
@@ -1729,10 +1732,10 @@ impl Provider for PostgresProvider {
             _ => (None, None, None, None, None),
         };
 
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "SELECT {}.enqueue_worker_work($1, $2, $3, $4, $5, $6, $7)",
             self.schema_name
-        ))
+        )))
         .bind(work_item)
         .bind(now_ms)
         .bind(&instance_id)
@@ -1792,10 +1795,10 @@ impl Provider for PostgresProvider {
         let Some(completion) = completion else {
             let now_ms = Self::now_millis();
             // Call ack_worker with NULL completion to delete without enqueueing
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "SELECT {}.ack_worker($1, NULL, NULL, $2)",
                 self.schema_name
-            ))
+            )))
             .bind(token)
             .bind(now_ms)
             .execute(&*self.pool)
@@ -1847,10 +1850,10 @@ impl Provider for PostgresProvider {
         let now_ms = Self::now_millis();
 
         // Call stored procedure to atomically delete worker item and enqueue completion
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "SELECT {}.ack_worker($1, $2, $3, $4)",
             self.schema_name
-        ))
+        )))
         .bind(token)
         .bind(instance_id)
         .bind(completion_json)
@@ -1901,10 +1904,10 @@ impl Provider for PostgresProvider {
         // Convert Duration to seconds for the stored procedure
         let extend_secs = extend_for.as_secs() as i64;
 
-        match sqlx::query(&format!(
+        match sqlx::query(AssertSqlSafe(format!(
             "SELECT {}.renew_work_item_lock($1, $2, $3)",
             self.schema_name
-        ))
+        )))
         .bind(token)
         .bind(now_ms)
         .bind(extend_secs)
@@ -1954,10 +1957,10 @@ impl Provider for PostgresProvider {
         let now_ms = Self::now_millis();
         let delay_param: Option<i64> = delay.map(|d| d.as_millis() as i64);
 
-        match sqlx::query(&format!(
+        match sqlx::query(AssertSqlSafe(format!(
             "SELECT {}.abandon_work_item($1, $2, $3, $4)",
             self.schema_name
-        ))
+        )))
         .bind(token)
         .bind(now_ms)
         .bind(delay_param)
@@ -2025,10 +2028,10 @@ impl Provider for PostgresProvider {
             // Get current time from application for consistent time reference
             let now_ms = Self::now_millis();
 
-            let result = sqlx::query(&format!(
+            let result = sqlx::query(AssertSqlSafe(format!(
                 "SELECT {}.renew_orchestration_item_lock($1, $2, $3)",
                 self.schema_name
-            ))
+            )))
             .bind(token)
             .bind(now_ms)
             .bind(extend_secs)
@@ -2169,10 +2172,10 @@ impl Provider for PostgresProvider {
         // Pass NULL for orchestration_name, orchestration_version, execution_id parameters
 
         // Call stored procedure to enqueue work
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "SELECT {}.enqueue_orchestrator_work($1, $2, $3, $4, $5, $6)",
             self.schema_name
-        ))
+        )))
         .bind(instance_id)
         .bind(&work_item)
         .bind(visible_at)
@@ -2210,10 +2213,10 @@ impl Provider for PostgresProvider {
         instance: &str,
         execution_id: u64,
     ) -> Result<Vec<Event>, ProviderError> {
-        let event_data_rows: Vec<String> = sqlx::query_scalar(&format!(
+        let event_data_rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT event_data FROM {} WHERE instance_id = $1 AND execution_id = $2 ORDER BY event_id",
             self.table_name("history")
-        ))
+        )))
         .bind(instance)
         .bind(execution_id as i64)
         .fetch_all(&*self.pool)
@@ -2249,10 +2252,10 @@ impl Provider for PostgresProvider {
         let idle_timeout_ms = idle_timeout.as_millis() as i64;
         let owner_ids_vec: Vec<&str> = owner_ids.to_vec();
 
-        let result = sqlx::query_scalar::<_, i64>(&format!(
+        let result = sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
             "SELECT {}.renew_session_lock($1, $2, $3, $4)",
             self.schema_name
-        ))
+        )))
         .bind(&owner_ids_vec)
         .bind(now_ms)
         .bind(extend_ms)
@@ -2279,10 +2282,10 @@ impl Provider for PostgresProvider {
     ) -> Result<usize, ProviderError> {
         let now_ms = Self::now_millis();
 
-        let result = sqlx::query_scalar::<_, i64>(&format!(
+        let result = sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
             "SELECT {}.cleanup_orphaned_sessions($1)",
             self.schema_name
-        ))
+        )))
         .bind(now_ms)
         .fetch_one(&*self.pool)
         .await
@@ -2308,10 +2311,10 @@ impl Provider for PostgresProvider {
         instance: &str,
         last_seen_version: u64,
     ) -> Result<Option<(Option<String>, u64)>, ProviderError> {
-        let row = sqlx::query_as::<_, (Option<String>, i64)>(&format!(
+        let row = sqlx::query_as::<_, (Option<String>, i64)>(AssertSqlSafe(format!(
             "SELECT * FROM {}.get_custom_status($1, $2)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .bind(last_seen_version as i64)
         .fetch_optional(&*self.pool)
@@ -2329,10 +2332,10 @@ impl Provider for PostgresProvider {
         instance_id: &str,
         key: &str,
     ) -> Result<Option<String>, ProviderError> {
-        let row: Option<(Option<String>, bool)> = sqlx::query_as(&format!(
+        let row: Option<(Option<String>, bool)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.get_kv_value($1, $2)",
             self.schema_name
-        ))
+        )))
         .bind(instance_id)
         .bind(key)
         .fetch_optional(&*self.pool)
@@ -2346,10 +2349,10 @@ impl Provider for PostgresProvider {
         &self,
         instance_id: &str,
     ) -> Result<std::collections::HashMap<String, String>, ProviderError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.get_kv_all_values($1)",
             self.schema_name
-        ))
+        )))
         .bind(instance_id)
         .fetch_all(&*self.pool)
         .await
@@ -2363,10 +2366,10 @@ impl Provider for PostgresProvider {
         &self,
         instance: &str,
     ) -> Result<Option<SystemStats>, ProviderError> {
-        let row: Option<(bool, i64, i64, i64, i64, i64)> = sqlx::query_as(&format!(
+        let row: Option<(bool, i64, i64, i64, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.get_instance_stats($1)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .fetch_optional(&*self.pool)
         .await
@@ -2396,10 +2399,10 @@ impl Provider for PostgresProvider {
 impl ProviderAdmin for PostgresProvider {
     #[instrument(skip(self), target = "duroxide::providers::postgres")]
     async fn list_instances(&self) -> Result<Vec<String>, ProviderError> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT instance_id FROM {}.list_instances()",
             self.schema_name
-        ))
+        )))
         .fetch_all(&*self.pool)
         .await
         .map_err(|e| self.sqlx_to_provider_error("list_instances", e))
@@ -2407,10 +2410,10 @@ impl ProviderAdmin for PostgresProvider {
 
     #[instrument(skip(self), fields(status = %status), target = "duroxide::providers::postgres")]
     async fn list_instances_by_status(&self, status: &str) -> Result<Vec<String>, ProviderError> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT instance_id FROM {}.list_instances_by_status($1)",
             self.schema_name
-        ))
+        )))
         .bind(status)
         .fetch_all(&*self.pool)
         .await
@@ -2419,10 +2422,10 @@ impl ProviderAdmin for PostgresProvider {
 
     #[instrument(skip(self), fields(instance = %instance), target = "duroxide::providers::postgres")]
     async fn list_executions(&self, instance: &str) -> Result<Vec<u64>, ProviderError> {
-        let execution_ids: Vec<i64> = sqlx::query_scalar(&format!(
+        let execution_ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT execution_id FROM {}.list_executions($1)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .fetch_all(&*self.pool)
         .await
@@ -2437,10 +2440,10 @@ impl ProviderAdmin for PostgresProvider {
         instance: &str,
         execution_id: u64,
     ) -> Result<Vec<Event>, ProviderError> {
-        let event_data_rows: Vec<String> = sqlx::query_scalar(&format!(
+        let event_data_rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT out_event_data FROM {}.fetch_history_with_execution($1, $2)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .bind(execution_id as i64)
         .fetch_all(&*self.pool)
@@ -2469,10 +2472,10 @@ impl ProviderAdmin for PostgresProvider {
 
     #[instrument(skip(self), fields(instance = %instance), target = "duroxide::providers::postgres")]
     async fn latest_execution_id(&self, instance: &str) -> Result<u64, ProviderError> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT {}.latest_execution_id($1)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .fetch_optional(&*self.pool)
         .await
@@ -2493,10 +2496,10 @@ impl ProviderAdmin for PostgresProvider {
             Option<String>,
             Option<String>,
             Option<String>,
-        )> = sqlx::query_as(&format!(
+        )> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.get_instance_info($1)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .fetch_optional(&*self.pool)
         .await
@@ -2543,10 +2546,10 @@ impl ProviderAdmin for PostgresProvider {
             chrono::DateTime<Utc>,
             Option<chrono::DateTime<Utc>>,
             i64,
-        )> = sqlx::query_as(&format!(
+        )> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.get_execution_info($1, $2)",
             self.schema_name
-        ))
+        )))
         .bind(instance)
         .bind(execution_id as i64)
         .fetch_optional(&*self.pool)
@@ -2568,10 +2571,10 @@ impl ProviderAdmin for PostgresProvider {
 
     #[instrument(skip(self), target = "duroxide::providers::postgres")]
     async fn get_system_metrics(&self) -> Result<SystemMetrics, ProviderError> {
-        let row: Option<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(&format!(
+        let row: Option<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.get_system_metrics()",
             self.schema_name
-        ))
+        )))
         .fetch_optional(&*self.pool)
         .await
         .map_err(|e| self.sqlx_to_provider_error("get_system_metrics", e))?;
@@ -2601,10 +2604,10 @@ impl ProviderAdmin for PostgresProvider {
     async fn get_queue_depths(&self) -> Result<QueueDepths, ProviderError> {
         let now_ms = Self::now_millis();
 
-        let row: Option<(i64, i64)> = sqlx::query_as(&format!(
+        let row: Option<(i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.get_queue_depths($1)",
             self.schema_name
-        ))
+        )))
         .bind(now_ms)
         .fetch_optional(&*self.pool)
         .await
@@ -2625,10 +2628,10 @@ impl ProviderAdmin for PostgresProvider {
 
     #[instrument(skip(self), fields(instance = %instance_id), target = "duroxide::providers::postgres")]
     async fn list_children(&self, instance_id: &str) -> Result<Vec<String>, ProviderError> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT child_instance_id FROM {}.list_children($1)",
             self.schema_name
-        ))
+        )))
         .bind(instance_id)
         .fetch_all(&*self.pool)
         .await
@@ -2639,11 +2642,13 @@ impl ProviderAdmin for PostgresProvider {
     async fn get_parent_id(&self, instance_id: &str) -> Result<Option<String>, ProviderError> {
         // The stored procedure raises an exception if instance doesn't exist
         // Otherwise returns the parent_instance_id (which may be NULL)
-        let result: Result<Option<String>, _> =
-            sqlx::query_scalar(&format!("SELECT {}.get_parent_id($1)", self.schema_name))
-                .bind(instance_id)
-                .fetch_one(&*self.pool)
-                .await;
+        let result: Result<Option<String>, _> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT {}.get_parent_id($1)",
+            self.schema_name
+        )))
+        .bind(instance_id)
+        .fetch_one(&*self.pool)
+        .await;
 
         match result {
             Ok(parent_id) => Ok(parent_id),
@@ -2673,19 +2678,17 @@ impl ProviderAdmin for PostgresProvider {
             return Ok(DeleteInstanceResult::default());
         }
 
-        let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(&format!(
+        let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.delete_instances_atomic($1, $2)",
             self.schema_name
-        ))
+        )))
         .bind(ids)
         .bind(force)
         .fetch_optional(&*self.pool)
         .await
         .map_err(|e| {
             let err_str = e.to_string();
-            if err_str.contains("is Running") {
-                ProviderError::permanent("delete_instances_atomic", err_str)
-            } else if err_str.contains("Orphan detected") {
+            if err_str.contains("is Running") || err_str.contains("Orphan detected") {
                 ProviderError::permanent("delete_instances_atomic", err_str)
             } else {
                 self.sqlx_to_provider_error("delete_instances_atomic", e)
@@ -2774,7 +2777,7 @@ impl ProviderAdmin for PostgresProvider {
         sql.push_str(&format!(" LIMIT ${}", limit_param_num));
 
         // Build and execute query
-        let mut query = sqlx::query_scalar::<_, String>(&sql);
+        let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
         if let Some(ref ids) = filter.instance_ids {
             for id in ids {
                 query = query.bind(id);
@@ -2833,10 +2836,10 @@ impl ProviderAdmin for PostgresProvider {
         let keep_last: Option<i32> = options.keep_last.map(|v| v as i32);
         let completed_before_ms: Option<i64> = options.completed_before.map(|v| v as i64);
 
-        let row: Option<(i64, i64, i64)> = sqlx::query_as(&format!(
+        let row: Option<(i64, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {}.prune_executions($1, $2, $3)",
             self.schema_name
-        ))
+        )))
         .bind(instance_id)
         .bind(keep_last)
         .bind(completed_before_ms)
@@ -2926,7 +2929,7 @@ impl ProviderAdmin for PostgresProvider {
         sql.push_str(&format!(" LIMIT ${}", limit_param_num));
 
         // Build and execute query
-        let mut query = sqlx::query_scalar::<_, String>(&sql);
+        let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
         if let Some(ref ids) = filter.instance_ids {
             for id in ids {
                 query = query.bind(id);
@@ -3417,10 +3420,7 @@ mod entra_pipeline_tests {
         let (creds, rest) = stripped.split_once('@')?;
         let (user, password) = creds.split_once(':')?;
         let (hostport, db_with_query) = rest.split_once('/')?;
-        let (host, port_str) = hostport
-            .split_once(':')
-            .map(|(h, p)| (h, p))
-            .unwrap_or((hostport, "5432"));
+        let (host, port_str) = hostport.split_once(':').unwrap_or((hostport, "5432"));
         let port: u16 = port_str.parse().ok()?;
         let db = db_with_query.split('?').next()?;
         Some((
@@ -3493,7 +3493,7 @@ mod entra_pipeline_tests {
     /// the test (the schema cleanup script handles leaks).
     async fn drop_schema(pool: &PgPool, schema: &str) {
         let stmt = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
-        if let Err(e) = sqlx::query(&stmt).execute(pool).await {
+        if let Err(e) = sqlx::query(AssertSqlSafe(stmt)).execute(pool).await {
             eprintln!("warning: failed to drop schema {schema}: {e}");
         }
     }
@@ -3524,10 +3524,10 @@ mod entra_pipeline_tests {
         .expect("Entra pipeline must succeed against local PG with correct token");
 
         // Migrations ran: the schema-qualified `instances` table must exist.
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT to_regclass('{}.instances')::text AS r",
             schema
-        ))
+        )))
         .fetch_one(provider.pool())
         .await
         .expect("smoke query must succeed");
@@ -3602,9 +3602,9 @@ mod entra_pipeline_tests {
             .await
             .unwrap();
         let mut blocker = control.begin().await.unwrap();
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "LOCK TABLE {schema}.orchestrator_queue IN ACCESS EXCLUSIVE MODE"
-        ))
+        )))
         .execute(&mut *blocker)
         .await
         .unwrap();

@@ -4,7 +4,7 @@
 use anyhow::{ensure, Context, Result};
 use duroxide::providers::ProviderError;
 use sqlx::postgres::{types::Oid, PgListener, PgNotification};
-use sqlx::{pool::PoolConnection, Connection, PgPool, Postgres};
+use sqlx::{pool::PoolConnection, AssertSqlSafe, Connection, PgPool, Postgres, SqlSafeStr, SqlStr};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,7 +102,7 @@ impl LongPoller {
         let orch_notify = Arc::new(Notify::new());
         let worker_notify = Arc::new(Notify::new());
         let notifications = [orch_notify.clone(), worker_notify.clone()];
-        let timer_query = format!(
+        let timer_query = AssertSqlSafe(format!(
             "SELECT LEAST(\
              (SELECT CEIL(EXTRACT(EPOCH FROM visible_at) * 1000)::BIGINT \
               FROM {schema}.orchestrator_queue \
@@ -118,7 +118,8 @@ impl LongPoller {
              (SELECT MIN(locked_until) FROM {schema}.worker_queue \
               WHERE lock_token IS NOT NULL AND locked_until > $1), \
              (SELECT MIN(locked_until) FROM {schema}.sessions WHERE locked_until > $1))"
-        );
+        ))
+        .into_sql_str();
         let task = tokio::spawn(run(
             pool,
             listener,
@@ -167,7 +168,7 @@ async fn run(
     mut listener: PgListener,
     channels: [String; 2],
     notifications: [Arc<Notify>; 2],
-    timer_query: String,
+    timer_query: SqlStr,
     config: LongPollConfig,
 ) {
     let mut refresh = TimerRefresh::default();
@@ -177,7 +178,7 @@ async fn run(
             &mut listener,
             &channels,
             &notifications,
-            &timer_query,
+            timer_query.clone(),
             &config,
             &mut refresh,
         )
@@ -252,13 +253,13 @@ struct TimerRefresh {
 }
 
 impl TimerRefresh {
-    fn start(&mut self, pool: &PgPool, query: &str) {
+    fn start(&mut self, pool: &PgPool, query: &SqlStr) {
         // Keep the same scan across listener reconnects and client watchdog wakes.
         if self.task.is_none() {
             let pool = pool.clone();
-            let query = query.to_string();
+            let query = query.clone();
             self.task = Some(tokio::spawn(
-                async move { refresh_timers(&pool, &query).await },
+                async move { refresh_timers(&pool, query).await },
             ));
         }
     }
@@ -290,7 +291,7 @@ impl Drop for RefreshConnection {
     }
 }
 
-async fn refresh_timers(pool: &PgPool, query: &str) -> Result<TimerDeadlines> {
+async fn refresh_timers(pool: &PgPool, query: impl SqlSafeStr) -> Result<TimerDeadlines> {
     let mut connection = RefreshConnection(Some(pool.acquire().await?));
     let mut tx = connection
         .0
@@ -332,17 +333,18 @@ async fn run_connected(
     listener: &mut PgListener,
     channels: &[String; 2],
     notifications: &[Arc<Notify>; 2],
-    timer_query: &str,
+    timer_query: impl SqlSafeStr,
     config: &LongPollConfig,
     refresh: &mut TimerRefresh,
 ) -> Result<()> {
+    let timer_query = timer_query.into_sql_str();
     let mut timers: [Option<Instant>; 2] = [None, None];
     let mut next_refresh = Instant::now();
     let mut next_recovery = next_refresh;
     let mut refresh_started = next_refresh;
     // An adopted scan may have taken its snapshot before the new LISTEN.
     let mut pending_catchup = [refresh.task.is_some(); 2];
-    refresh.start(pool, timer_query);
+    refresh.start(pool, &timer_query);
     let mut refreshing = true;
     let mut refresh_failed = false;
     let mut refresh_stalled = false;
@@ -422,7 +424,7 @@ async fn run_connected(
             _ = sleep_until(next_refresh), if !refreshing => {
                 refresh_started = Instant::now();
                 refreshing_catchup = std::mem::take(&mut pending_catchup);
-                refresh.start(pool, timer_query);
+                refresh.start(pool, &timer_query);
                 refreshing = true;
                 refresh_stalled = false;
                 next_backstop = refresh_started + TIMER_REFRESH_BACKSTOP;
@@ -710,14 +712,11 @@ mod tests {
             .await
             .unwrap();
         let schema = format!("readonly_scan_{}", uuid::Uuid::new_v4().simple());
-        sqlx::Executor::execute(
-            &pool,
-            format!(
-                "CREATE SCHEMA {schema}; CREATE TABLE {schema}.probe (id BIGINT);
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.probe (id BIGINT);
              INSERT INTO {schema}.probe VALUES (7)"
-            )
-            .as_str(),
-        )
+        )))
+        .execute(&pool)
         .await
         .unwrap();
         let before: (i32, String) =
@@ -734,10 +733,10 @@ mod tests {
         .0;
         let write = refresh_timers(
             &pool,
-            &format!(
+            AssertSqlSafe(format!(
                 "WITH inserted AS (INSERT INTO {schema}.probe VALUES ($1) RETURNING id)
              SELECT id, NULL::BIGINT FROM inserted"
-            ),
+            )),
         )
         .await;
         let after: (i32, String) =
@@ -745,12 +744,13 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let rows: Vec<i64> =
-            sqlx::query_scalar(&format!("SELECT id FROM {schema}.probe ORDER BY id"))
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        let rows: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {schema}.probe ORDER BY id"
+        )))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&pool)
             .await
             .unwrap();
@@ -782,13 +782,10 @@ mod tests {
             .await
             .unwrap();
         let schema = format!("reconnect_snapshot_{}", uuid::Uuid::new_v4().simple());
-        sqlx::Executor::execute(
-            &pool,
-            format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE SCHEMA {schema}; CREATE TABLE {schema}.deadlines (queue INTEGER, due BIGINT)"
-        )
-            .as_str(),
-        )
+        )))
+        .execute(&pool)
         .await
         .unwrap();
         let query = format!(
@@ -812,7 +809,7 @@ mod tests {
                 let pool = pool.clone();
                 let query = query.clone();
                 async move {
-                    let result = refresh_timers(&pool, &query).await?;
+                    let result = refresh_timers(&pool, AssertSqlSafe(query.as_str())).await?;
                     snapshot_tx.send(result).unwrap();
                     release_rx.await.unwrap();
                     Ok(result)
@@ -839,7 +836,7 @@ mod tests {
                     &mut listener,
                     &channels,
                     &notifications,
-                    &query,
+                    AssertSqlSafe(query.as_str()),
                     &config,
                     &mut refresh
                 ),
@@ -859,9 +856,9 @@ mod tests {
         // The successful snapshot is already old, but its result is still in flight.
         let first = PostgresProvider::now_millis() + 1000;
         let second = first + 200;
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {schema}.deadlines VALUES (0, $1), (1, $2)"
-        ))
+        )))
         .bind(first)
         .bind(second)
         .execute(&pool)
@@ -875,7 +872,7 @@ mod tests {
                 &mut listener,
                 &channels,
                 &notifications,
-                &query,
+                AssertSqlSafe(query.as_str()),
                 &config,
                 &mut refresh,
             );
@@ -900,13 +897,13 @@ mod tests {
         };
         drop(refresh);
         drop(listener);
-        let deadlines: Vec<i64> = sqlx::query_scalar(&format!(
+        let deadlines: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT due FROM {schema}.deadlines ORDER BY queue"
-        ))
+        )))
         .fetch_all(&pool)
         .await
         .unwrap();
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&pool)
             .await
             .unwrap();
@@ -936,14 +933,11 @@ mod tests {
             .await
             .unwrap();
         let schema = format!("bounded_scan_{}", uuid::Uuid::new_v4().simple());
-        sqlx::Executor::execute(
-            &control,
-            format!(
-                "CREATE SCHEMA {schema}; CREATE TABLE {schema}.probe (id INTEGER);
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.probe (id INTEGER);
              INSERT INTO {schema}.probe VALUES (1)"
-            )
-            .as_str(),
-        )
+        )))
+        .execute(&control)
         .await
         .unwrap();
         let before: (i32, String, String) = sqlx::query_as(
@@ -952,9 +946,9 @@ mod tests {
         let valid = "SELECT $1::BIGINT, NULL::BIGINT";
         assert!(refresh_timers(&pool, valid).await.unwrap().0.is_some());
         let mut blocker = control.begin().await.unwrap();
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "LOCK TABLE {schema}.probe IN ACCESS EXCLUSIVE MODE"
-        ))
+        )))
         .execute(&mut *blocker)
         .await
         .unwrap();
@@ -963,23 +957,28 @@ mod tests {
             "SELECT $1::BIGINT, NULL::BIGINT FROM pg_sleep(2)".to_string(),
             format!("SELECT $1::BIGINT, NULL::BIGINT FROM {schema}.probe"),
         ] {
-            let error = timeout(Duration::from_secs(1), refresh_timers(&pool, &query))
-                .await
-                .expect("server timeout should beat the client backstop")
-                .unwrap_err();
+            let error = timeout(
+                Duration::from_secs(1),
+                refresh_timers(&pool, AssertSqlSafe(query.as_str())),
+            )
+            .await
+            .expect("server timeout should beat the client backstop")
+            .unwrap_err();
             let after: (i32, String, String) = sqlx::query_as(
                 "SELECT pg_backend_pid(), current_setting('lock_timeout'), current_setting('statement_timeout')",
             ).fetch_one(&pool).await.unwrap();
             outcomes.push((error, after));
         }
         blocker.rollback().await.unwrap();
-        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {schema}.probe"))
-            .fetch_one(&control)
-            .await
-            .unwrap();
+        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*) FROM {schema}.probe"
+        )))
+        .fetch_one(&control)
+        .await
+        .unwrap();
         assert!(refresh_timers(&pool, valid).await.unwrap().0.is_some());
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&control)
             .await
             .unwrap();
@@ -1088,7 +1087,7 @@ mod tests {
                     &mut listener,
                     &channels,
                     &notifications,
-                    &query,
+                    AssertSqlSafe(query.as_str()),
                     &LongPollConfig {
                         enabled: true,
                         ..Default::default()
@@ -1145,11 +1144,10 @@ mod tests {
             .await
             .unwrap();
         let schema = format!("inflight_timer_{}", uuid::Uuid::new_v4().simple());
-        sqlx::Executor::execute(
-            &control,
-            format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.deadlines (due BIGINT)")
-                .as_str(),
-        )
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.deadlines (due BIGINT)"
+        )))
+        .execute(&control)
         .await
         .unwrap();
         let channels = [format!("{schema}_orch"), format!("{schema}_worker")];
@@ -1163,10 +1161,11 @@ mod tests {
             listener,
             channels.clone(),
             notifications.clone(),
-            format!(
+            AssertSqlSafe(format!(
                 "SELECT NULL::BIGINT, (SELECT min(due) FROM {schema}.deadlines WHERE due > $1)
                      FROM {MARK_COMPLETED_SCAN}"
-            ),
+            ))
+            .into_sql_str(),
             LongPollConfig {
                 enabled: true,
                 timer_grace_period: Duration::ZERO,
@@ -1188,12 +1187,14 @@ mod tests {
         // Stall acquisition, not a SQL statement subject to the 200ms timeout.
         let second = PostgresProvider::now_millis() + 50;
         let third = second + 500;
-        sqlx::query(&format!("INSERT INTO {schema}.deadlines VALUES ($1), ($2)"))
-            .bind(second)
-            .bind(third)
-            .execute(&control)
-            .await
-            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {schema}.deadlines VALUES ($1), ($2)"
+        )))
+        .bind(second)
+        .bind(third)
+        .execute(&control)
+        .await
+        .unwrap();
         sqlx::query("SELECT pg_notify($1, $2), pg_notify($1, $3)")
             .bind(&channels[1])
             .bind(second.to_string())
@@ -1230,7 +1231,7 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&control)
             .await
             .unwrap();
@@ -1354,7 +1355,7 @@ mod tests {
             listener,
             channels.clone(),
             notifications.clone(),
-            "SELECT NULL::BIGINT, NULL::BIGINT WHERE $1::BIGINT IS NOT NULL".to_string(),
+            SqlStr::from_static("SELECT NULL::BIGINT, NULL::BIGINT WHERE $1::BIGINT IS NOT NULL"),
             LongPollConfig {
                 enabled: true,
                 notifier_poll_interval: Duration::from_millis(50),
@@ -1491,7 +1492,7 @@ mod tests {
             listener,
             channels,
             notifications.clone(),
-            "SELECT NULL::BIGINT, NULL::BIGINT WHERE $1::BIGINT IS NOT NULL".to_string(),
+            SqlStr::from_static("SELECT NULL::BIGINT, NULL::BIGINT WHERE $1::BIGINT IS NOT NULL"),
             LongPollConfig {
                 enabled: true,
                 ..Default::default()

@@ -125,15 +125,16 @@ async fn renew_across(interleaving: Interleaving) {
             }
             Interleaving::FetchTakesOver => {
                 // Fetch as if the lease had expired.
-                let (fetched, new_token): (String, String) = sqlx::query_as(&format!(
-                    "SELECT out_instance_id, out_lock_token
+                let (fetched, new_token): (String, String) =
+                    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                        "SELECT out_instance_id, out_lock_token
                        FROM {schema}.fetch_orchestration_item($1, $2, NULL, NULL)"
-                ))
-                .bind(now_ms() + 120_000)
-                .bind(30_000_i64)
-                .fetch_one(&mut *gate)
-                .await
-                .expect("takeover fetch failed");
+                    )))
+                    .bind(now_ms() + 120_000)
+                    .bind(30_000_i64)
+                    .fetch_one(&mut *gate)
+                    .await
+                    .expect("takeover fetch failed");
                 assert_eq!(fetched, instance);
                 assert_ne!(new_token, token);
                 let locked_until = deadline_in(&mut gate, &schema, &instance).await;
@@ -165,9 +166,9 @@ async fn renew_across(interleaving: Interleaving) {
                 }
             }
             Interleaving::OtherRenewalExtends => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {schema}.renew_orchestration_item_lock($1, $2, $3)"
-                ))
+                )))
                 .bind(&token)
                 .bind(now_ms())
                 .bind(120_i64)
@@ -315,19 +316,21 @@ async fn lock_token_lookups_use_a_unique_index() {
         assert_eq!(column, "lock_token");
 
         // Enough live leases that the planner prefers an index to a table scan.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {schema}.instance_locks (instance_id, lock_token, locked_until, locked_at)
              SELECT 'instance-' || g, 'lock_' || gen_random_uuid(),
                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 600000, 0
                FROM generate_series(1, 5000) AS g"
-        ))
+        )))
         .execute(&pool)
         .await
         .expect("failed to fill instance_locks");
-        sqlx::query(&format!("ANALYZE {schema}.instance_locks"))
-            .execute(&pool)
-            .await
-            .expect("failed to analyze instance_locks");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ANALYZE {schema}.instance_locks"
+        )))
+        .execute(&pool)
+        .await
+        .expect("failed to analyze instance_locks");
 
         // The lookups of abandon, and of renewal and acknowledge.
         for predicate in [
@@ -335,9 +338,9 @@ async fn lock_token_lookups_use_a_unique_index() {
             "lock_token = 'lock_unknown'
                AND locked_until > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
         ] {
-            let plan: Vec<String> = sqlx::query_scalar(&format!(
+            let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "EXPLAIN SELECT instance_id FROM {schema}.instance_locks WHERE {predicate}"
-            ))
+            )))
             .fetch_all(&pool)
             .await
             .expect("failed to explain the token lookup");
@@ -348,12 +351,12 @@ async fn lock_token_lookups_use_a_unique_index() {
             );
         }
 
-        let duplicate = sqlx::query(&format!(
+        let duplicate = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {schema}.instance_locks (instance_id, lock_token, locked_until, locked_at)
              SELECT 'instance-duplicate', lock_token, 0, 0
                FROM {schema}.instance_locks
               LIMIT 1"
-        ))
+        )))
         .execute(&pool)
         .await
         .expect_err("a lock token must not name two instances");

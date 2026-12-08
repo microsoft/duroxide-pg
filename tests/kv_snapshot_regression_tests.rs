@@ -53,12 +53,12 @@ async fn enqueue_start(provider: &PostgresProvider, instance: &str) {
 }
 
 async fn insert_kv_row(provider: &PostgresProvider, instance: &str, key: &str, value: &str) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {}.kv_store \
          (instance_id, key, value, execution_id, last_updated_at_ms) \
          VALUES ($1, $2, $3, $4, $5)",
         provider.schema_name()
-    ))
+    )))
     .bind(instance)
     .bind(key)
     .bind(value)
@@ -91,7 +91,7 @@ async fn install_legacy_fetch_function(provider: &PostgresProvider) -> String {
         legacy_definition, current_definition,
         "test setup did not replace the KV snapshot shape"
     );
-    sqlx::query(&legacy_definition)
+    sqlx::query(sqlx::AssertSqlSafe(legacy_definition))
         .execute(provider.pool())
         .await
         .expect("install legacy fetch function");
@@ -107,10 +107,10 @@ async fn fetch_item(provider: &PostgresProvider) -> (OrchestrationItem, String, 
 }
 
 async fn queue_count(provider: &PostgresProvider, instance: &str) -> i64 {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {}.orchestrator_queue WHERE instance_id = $1",
         provider.schema_name()
-    ))
+    )))
     .bind(instance)
     .fetch_one(provider.pool())
     .await
@@ -214,7 +214,7 @@ async fn kv_snapshot_error_keeps_each_attempt_counted() {
 
     // Repair the schema. The attempts spent on the broken snapshot stay
     // counted, and the real snapshot comes back intact.
-    sqlx::query(&current_definition)
+    sqlx::query(sqlx::AssertSqlSafe(current_definition))
         .execute(provider.pool())
         .await
         .expect("restore fetch function");
@@ -350,11 +350,11 @@ async fn malformed_history_is_not_acknowledged_as_an_orphan_message() {
         .expect("create provider");
     let instance = "malformed-history";
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}.history \
          (instance_id, execution_id, event_id, event_type, event_data, created_at) \
          VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)"
-    ))
+    )))
     .bind(instance)
     .bind(duroxide::INITIAL_EXECUTION_ID as i64)
     .bind(duroxide::INITIAL_EVENT_ID as i64)

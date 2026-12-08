@@ -49,16 +49,16 @@ async fn cached_plan_invalidation_is_retried() {
     // 3. Replace the stored procedure with one that returns a different type.
     //    This simulates what happens when a migration runs DROP + CREATE OR
     //    REPLACE on a function while workers are actively polling.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         DROP FUNCTION IF EXISTS {schema}.fetch_orchestration_item(BIGINT, BIGINT, BIGINT, BIGINT);
         "#
-    ))
+    )))
     .execute(provider.pool())
     .await
     .expect("DROP FUNCTION should succeed");
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         CREATE FUNCTION {schema}.fetch_orchestration_item(
             p_now_ms BIGINT,
@@ -84,7 +84,7 @@ async fn cached_plan_invalidation_is_retried() {
         END;
         $$ LANGUAGE plpgsql;
         "#
-    ))
+    )))
     .execute(provider.pool())
     .await
     .expect("CREATE FUNCTION should succeed");
