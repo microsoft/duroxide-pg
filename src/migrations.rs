@@ -54,6 +54,11 @@ struct Migration {
 }
 
 /// Migration runner that handles schema-qualified migrations
+///
+/// The pool must be a SQLx 0.9 [`PgPool`]; SQLx 0.8 pools are not interchangeable.
+/// Schema names must match `[A-Za-z_][A-Za-z0-9_]*`. Construction is infallible;
+/// [`Self::migrate`] and [`Self::verify`] reject invalid names before acquiring
+/// a connection or issuing SQL.
 pub struct MigrationRunner {
     pool: Arc<PgPool>,
     schema_name: String,
@@ -74,6 +79,9 @@ impl Drop for MigrationConnection {
 
 impl MigrationRunner {
     /// Create a new migration runner
+    ///
+    /// Does not access the database or validate the schema name. Validation
+    /// occurs when [`Self::migrate`] or [`Self::verify`] is called.
     pub fn new(pool: Arc<PgPool>, schema_name: String) -> Self {
         Self { pool, schema_name }
     }
@@ -124,6 +132,9 @@ impl MigrationRunner {
     }
 
     /// Run all pending migrations
+    ///
+    /// Returns an error before database access if the schema name does not
+    /// match `[A-Za-z_][A-Za-z0-9_]*`.
     pub async fn migrate(&self) -> Result<()> {
         self.migrate_with_notifications(false).await
     }
@@ -165,6 +176,8 @@ impl MigrationRunner {
     ///
     /// Returns an error if the `_duroxide_migrations` table is missing in
     /// `schema_name` or if any bundled migration version is absent from it.
+    /// A schema name outside `[A-Za-z_][A-Za-z0-9_]*` is rejected before
+    /// acquiring a connection or issuing SQL.
     ///
     /// Intended for processes that must not perform DDL (e.g. application
     /// backends, where a separately privileged worker is responsible for

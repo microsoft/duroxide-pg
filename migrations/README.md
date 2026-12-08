@@ -2,6 +2,43 @@
 
 This project uses a custom migration system for PostgreSQL schema management. Migrations are stored as SQL files in the `migrations/` directory and are automatically applied when the provider is initialized.
 
+## Planned 0.3.0 upgrade (unreleased)
+
+The SQLx 0.9/core-provider 0.3.x dependency upgrade adds no SQL migration or
+stored-data conversion. The [upgrade fixture](../tests/fixtures/sqlx-upgrade/README.md)
+demonstrates recovery from core 0.2.1/provider 0.2.0 without changing the existing
+migration ledger or stored function definitions. Earlier releases still need
+their applicable migrations; preserve the
+[0.1-to-0.2 cutover requirements](#upgrading-safely) below.
+
+1. Pause new submissions, deletion, pruning and other maintenance jobs.
+2. Stop **every old worker, client, provider and direct SQL caller**. Wait for
+   in-flight calls and transactions to finish, then close their connection pools.
+   This drains calls, not every durable orchestration: pending waits and queued
+   work stay in storage for the new runtime.
+3. Take a consistent backup while all callers remain stopped. Establish how
+   restoring it would affect later work and external side effects.
+4. Start one new process using matching core/provider 0.3.x binaries and
+   `MigrationPolicy::ApplyAll`. Keep other callers stopped until initialization
+   succeeds. It performs the existing migration checks and applies any migrations
+   required by the source release; the dependency upgrade itself adds none.
+5. Restart only new binaries and updated direct SQL callers. Verify recovery
+   before accepting new traffic, then review retention cutoffs before resuming
+   deletion and pruning. Processes configured with `VerifyOnly` must start after
+   the initializing process has completed.
+
+Review explicit replay-version range settings. Default old workers cannot
+claim executions pinned by 0.3.0; do not relabel pins or widen an old worker's
+range to bypass that protection. No rolling or mixed-version operation is
+qualified by an unchanged schema.
+
+**Rollback is not an in-place downgrade guarantee.** Stop and drain new callers
+before any rollback. Restoring a consistent pre-upgrade backup can discard
+post-snapshot durable work and cannot undo external side effects; plan their
+reconciliation separately. The fixture's old-worker rejection phase is a
+safeguard check, not a supported procedure for running old workers on a live
+upgraded store.
+
 ## Migration Files
 
 Migrations are numbered sequentially and follow the naming pattern:

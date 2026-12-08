@@ -611,6 +611,8 @@ impl PostgresProvider {
     }
 
     /// Get the database pool (for testing)
+    ///
+    /// This is a SQLx 0.9 [`PgPool`]; SQLx 0.8 pools are not interchangeable.
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
