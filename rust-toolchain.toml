@@ -4,3 +4,4 @@
 # After changing this version, also update the internal pipelines to match.
 channel = "1.97.1"
 profile = "minimal"
+components = ["rustfmt"]
