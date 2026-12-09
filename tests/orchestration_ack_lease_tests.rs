@@ -131,9 +131,9 @@ async fn acknowledge_rolls_back_when_its_lock_disappears() {
         );
         wait_for_advisory_holder(&pool, ready_key).await;
 
-        let deleted = sqlx::query(&format!(
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {schema}.instance_locks WHERE instance_id = $1"
-        ))
+        )))
         .bind(&instance)
         .execute(&pool)
         .await
@@ -331,10 +331,10 @@ async fn runtime_charges_an_order_once_when_another_worker_fetches_during_the_ac
             |kind| matches!(kind, EventKind::ActivityScheduled { .. }),
         )
         .await;
-        let redelivered: i64 = sqlx::query_scalar(&format!(
+        let redelivered: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {schema}.orchestrator_queue
               WHERE instance_id = $1 AND work_item LIKE '%QueueMessage%'"
-        ))
+        )))
         .bind(&instance)
         .fetch_one(&pool)
         .await

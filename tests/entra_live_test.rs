@@ -102,7 +102,10 @@ async fn entra_live_smoke_test() {
     // Best-effort cleanup. Failure here doesn't fail the test — the schema is
     // unique per run and easily dropped manually.
     let drop_sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
-    if let Err(e) = sqlx::query(&drop_sql).execute(provider.pool()).await {
+    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(drop_sql))
+        .execute(provider.pool())
+        .await
+    {
         eprintln!("warning: failed to drop test schema {schema}: {e:#}");
     }
 }

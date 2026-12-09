@@ -22,21 +22,19 @@ async fn seed_instances(
         .await
         .expect("failed to create provider");
     for instance_id in instance_ids {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {schema}.instances
                  (instance_id, orchestration_name, current_execution_id, created_at, updated_at)
              VALUES ($1, 'test', $2, to_timestamp(0), to_timestamp(0))"
-        ))
+        )))
         .bind(*instance_id)
         .bind(current_execution_id)
         .execute(provider.pool())
         .await
         .expect("failed to seed instance");
     }
-    sqlx::Executor::execute(
-        provider.pool(),
-        format!(
-            "INSERT INTO {schema}.executions
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.executions
              (instance_id, execution_id, status, started_at, completed_at)
          SELECT i.instance_id, n,
                 CASE WHEN n < i.current_execution_id THEN 'ContinuedAsNew' ELSE 'Running' END,
@@ -47,16 +45,15 @@ async fn seed_instances(
              (instance_id, execution_id, event_id, event_type, event_data, created_at)
          SELECT instance_id, execution_id, 1, 'Event', 'original', to_timestamp(0)
          FROM {schema}.executions;"
-        )
-        .as_str(),
-    )
+    )))
+    .execute(provider.pool())
     .await
     .expect("failed to seed pruning history");
     provider
 }
 
 async fn durable_state(connection: &mut PgConnection, schema: &str) -> Value {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT jsonb_build_object(
              'instances', (SELECT jsonb_agg(i ORDER BY i.instance_id)
                            FROM {schema}.instances i),
@@ -64,7 +61,7 @@ async fn durable_state(connection: &mut PgConnection, schema: &str) -> Value {
                             FROM {schema}.executions e),
              'history', (SELECT jsonb_agg(h ORDER BY h.instance_id, h.execution_id, h.event_id)
                          FROM {schema}.history h))"
-    ))
+    )))
     .fetch_one(connection)
     .await
     .expect("failed to snapshot durable state")
@@ -75,9 +72,9 @@ async fn prune_batch(pool: PgPool, schema: String) -> Result<BatchResult, sqlx::
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await?;
-    let result = sqlx::query_as(&format!(
+    let result = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM {schema}.prune_executions_batch('', 0, 2000, 10)"
-    ))
+    )))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -127,14 +124,14 @@ async fn batch_pruning_does_not_lock_ineligible_instances() {
             2,
         )
         .await;
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "UPDATE {schema}.instances SET current_execution_id=1 WHERE instance_id='a-current';
              UPDATE {schema}.instances SET current_execution_id=0 WHERE instance_id='b-future';
              UPDATE {schema}.executions SET status='Running' WHERE instance_id='c-running';
              UPDATE {schema}.executions SET completed_at=NULL WHERE instance_id='d-null';
              UPDATE {schema}.executions SET completed_at=to_timestamp(2) WHERE instance_id='e-cutoff';
              UPDATE {schema}.executions SET completed_at=to_timestamp(3) WHERE instance_id='f-young';"
-        ))
+        )))
         .execute(provider.pool())
         .await
         .unwrap();
@@ -146,10 +143,10 @@ async fn batch_pruning_does_not_lock_ineligible_instances() {
                 .expect("seeded durable rows must exist")
                 .retain(|row| row["instance_id"] != "z-eligible" || row["execution_id"] != 1);
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT 1 FROM {schema}.instances WHERE instance_id <> 'z-eligible'
              ORDER BY instance_id FOR NO KEY UPDATE"
-        ))
+        )))
         .execute(&mut *locked)
         .await
         .unwrap();
@@ -161,9 +158,9 @@ async fn batch_pruning_does_not_lock_ineligible_instances() {
             .unwrap();
         let result: BatchResult = timed(
             "pruning past locked ineligible instances",
-            sqlx::query_as(&format!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT * FROM {schema}.prune_executions_batch('', 0, 2000, 1000)"
-            ))
+            )))
             .fetch_one(&mut *prune),
         )
         .await
@@ -185,17 +182,15 @@ async fn batch_pruning_preserves_a_deleted_and_recreated_instance() {
     with_schema(|schema| async move {
         let provider = seed_instances(&schema, &["pruning-race"], 2).await;
         let mut replacement = provider.pool().begin().await.unwrap();
-        let deleted: (i64, i64, i64, i64) = sqlx::query_as(&format!(
+        let deleted: (i64, i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {schema}.delete_instances_atomic(ARRAY['pruning-race'], TRUE)"
-        ))
+        )))
         .fetch_one(&mut *replacement)
         .await
         .expect("failed to delete the original instance");
         assert_eq!(deleted, (1, 2, 2, 0));
-        sqlx::Executor::execute(
-            &mut *replacement,
-            format!(
-                "INSERT INTO {schema}.instances
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {schema}.instances
                  (instance_id, orchestration_name, current_execution_id, created_at, updated_at)
              VALUES ('pruning-race', 'replacement', 1, to_timestamp(3), to_timestamp(3));
              INSERT INTO {schema}.executions
@@ -204,9 +199,8 @@ async fn batch_pruning_preserves_a_deleted_and_recreated_instance() {
              INSERT INTO {schema}.history
                  (instance_id, execution_id, event_id, event_type, event_data, created_at)
              VALUES ('pruning-race', 1, 1, 'Event', 'replacement', to_timestamp(3));"
-            )
-            .as_str(),
-        )
+        )))
+        .execute(&mut *replacement)
         .await
         .expect("failed to recreate the instance");
         let before = durable_state(&mut replacement, &schema).await;
@@ -237,16 +231,13 @@ async fn batch_pruning_rechecks_eligibility_after_an_instance_lock_wait() {
     with_schema(|schema| async move {
         let provider = seed_instances(&schema, &["pruning-race"], 2).await;
         let mut update = provider.pool().begin().await.unwrap();
-        sqlx::Executor::execute(
-            &mut *update,
-            format!(
-                "UPDATE {schema}.instances SET updated_at = to_timestamp(3)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "UPDATE {schema}.instances SET updated_at = to_timestamp(3)
              WHERE instance_id = 'pruning-race';
              UPDATE {schema}.executions SET status = 'Running'
              WHERE instance_id = 'pruning-race' AND execution_id = 1;"
-            )
-            .as_str(),
-        )
+        )))
+        .execute(&mut *update)
         .await
         .expect("failed to update execution eligibility");
         let before = durable_state(&mut update, &schema).await;
@@ -287,9 +278,9 @@ async fn batch_pruning_and_multi_instance_deletion_lock_in_the_same_order() {
             let mut tx = delete_pool.begin().await?;
             // Without ORDER BY, this visits b before waiting for the batch's a lock.
             sqlx::Executor::execute(&mut *tx, SEQUENTIAL_SCANS_ONLY).await?;
-            let result: (i64, i64, i64, i64) = sqlx::query_as(&format!(
+            let result: (i64, i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT * FROM {delete_schema}.delete_instances_atomic(ARRAY['b', 'a'], TRUE)"
-            ))
+            )))
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -324,14 +315,11 @@ async fn batch_and_whole_instance_pruning_share_the_instance_lock() {
     with_schema(|schema| async move {
         let provider = seed_instances(&schema, &["pruning-race"], 3).await;
         // Force the old whole-instance pruner to visit generation 2 before 1.
-        sqlx::Executor::execute(
-            provider.pool(),
-            format!(
-                "CREATE INDEX reverse_execution_order ON {schema}.executions (execution_id DESC);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE INDEX reverse_execution_order ON {schema}.executions (execution_id DESC);
                  CLUSTER {schema}.executions USING reverse_execution_order;"
-            )
-            .as_str(),
-        )
+        )))
+        .execute(provider.pool())
         .await
         .expect("failed to arrange reverse generation heap order");
         let mut connection = provider.pool().acquire().await.unwrap();
@@ -354,9 +342,9 @@ async fn batch_and_whole_instance_pruning_share_the_instance_lock() {
         let whole = tokio::spawn(async move {
             let mut tx = whole_pool.begin().await?;
             sqlx::Executor::execute(&mut *tx, SEQUENTIAL_SCANS_ONLY).await?;
-            let result: (i64, i64, i64) = sqlx::query_as(&format!(
+            let result: (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT * FROM {whole_schema}.prune_executions('pruning-race', NULL, 2000)"
-            ))
+            )))
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;

@@ -36,10 +36,12 @@ async fn cleanup_schema(schema_name: &str) {
         .await
         .expect("Failed to connect for cleanup");
 
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
-        .execute(&pool)
-        .await
-        .expect("Failed to drop schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema_name} CASCADE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("Failed to drop schema");
 }
 
 async fn create_pre_0027_schema(pool: &sqlx::PgPool, schema: &str) {
@@ -52,7 +54,7 @@ async fn create_pre_0027_schema(pool: &sqlx::PgPool, schema: &str) {
     files.sort_by_key(|file| file.path());
 
     let mut tx = pool.begin().await.unwrap();
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE SCHEMA {schema};
          SET LOCAL search_path TO {schema}, pg_temp;
          CREATE TABLE _duroxide_migrations (
@@ -60,7 +62,7 @@ async fn create_pre_0027_schema(pool: &sqlx::PgPool, schema: &str) {
              name TEXT NOT NULL,
              applied_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
          );"
-    ))
+    )))
     .execute(&mut *tx)
     .await
     .unwrap();
@@ -106,7 +108,7 @@ async fn test_continue_as_new_backfill_reports_malformed_history_key() {
         .await
         .unwrap();
     create_pre_0027_schema(&pool, &schema).await;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}.instances
              (instance_id, orchestration_name, current_execution_id, created_at, updated_at)
          VALUES ('damaged-history', 'test', 3, to_timestamp(0), to_timestamp(0));
@@ -120,7 +122,7 @@ async fn test_continue_as_new_backfill_reports_malformed_history_key() {
          SELECT 'damaged-history', n, 7, 'Event',
                 '{{\"type\":\"OrchestrationContinuedAsNew\",\"input\":\"next\"}}', to_timestamp(n)
          FROM generate_series(1, 2) n;"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
@@ -147,23 +149,26 @@ async fn test_continue_as_new_backfill_reports_malformed_history_key() {
             "22003",
         ),
     ] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {schema}.history SET event_data=$1
              WHERE instance_id='damaged-history' AND execution_id=2 AND event_id=7"
-        ))
+        )))
         .bind(payload)
         .execute(&pool)
         .await
         .unwrap();
-        let before: serde_json::Value = sqlx::query_scalar(&snapshot_sql)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let before: serde_json::Value =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(snapshot_sql.as_str()))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query(&format!("SET LOCAL search_path TO {schema}, pg_temp"))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL search_path TO {schema}, pg_temp"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         let error = sqlx::raw_sql(include_str!(
             "../migrations/0027_continue_as_new_completed_at.sql"
         ))
@@ -175,10 +180,11 @@ async fn test_continue_as_new_backfill_reports_malformed_history_key() {
             .await
             .err()
             .expect("startup must reject malformed durable history");
-        let after: serde_json::Value = sqlx::query_scalar(&snapshot_sql)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let after: serde_json::Value =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(snapshot_sql.as_str()))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(
             after, before,
             "a rejected backfill must not change the ledger, functions, or durable state"
@@ -202,30 +208,30 @@ async fn test_continue_as_new_backfill_reports_malformed_history_key() {
         }
     }
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {schema}.history
          SET event_data='{{\"type\":\"OrchestrationContinuedAsNew\",\"input\":\"next\"}}'
          WHERE instance_id='damaged-history' AND execution_id=2 AND event_id=7"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    let before: serde_json::Value = sqlx::query_scalar(&snapshot_sql)
+    let before: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(snapshot_sql.as_str()))
         .fetch_one(&pool)
         .await
         .unwrap();
     let provider = PostgresProvider::new_with_schema(&database_url, Some(&schema))
         .await
         .expect("valid history must allow the upgrade");
-    let timestamps: Vec<Option<i64>> = sqlx::query_scalar(&format!(
+    let timestamps: Vec<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT (extract(epoch FROM completed_at)*1000)::bigint FROM {schema}.executions
          ORDER BY execution_id"
-    ))
+    )))
     .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(timestamps, [Some(1_000), Some(2_000), None]);
-    let after: serde_json::Value = sqlx::query_scalar(&snapshot_sql)
+    let after: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(snapshot_sql.as_str()))
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -262,7 +268,7 @@ async fn verify_age_pruning(upgrade: bool) {
     if upgrade {
         // Constructors migrate eagerly. Rebuild the disposable schema from the
         // old prefix before generating history, rather than only downgrading ack.
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(store.pool())
             .await
             .unwrap();
@@ -310,11 +316,11 @@ async fn verify_age_pruning(upgrade: bool) {
     }
     let old_history = store.read_with_execution(instance, 1).await.unwrap();
     let current_history = store.read_with_execution(instance, 3).await.unwrap();
-    let times: Vec<i64> = sqlx::query_scalar(&format!(
+    let times: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT (extract(epoch FROM created_at)*1000)::bigint FROM {schema}.history
          WHERE instance_id=$1 AND event_data::jsonb->>'type'='OrchestrationContinuedAsNew'
          ORDER BY execution_id"
-    ))
+    )))
     .bind(instance)
     .fetch_all(store.pool())
     .await
@@ -337,7 +343,7 @@ async fn verify_age_pruning(upgrade: bool) {
             .completed_at
             .is_none());
         runtime.shutdown(Some(2_000)).await;
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {schema}.instances
                  (instance_id,orchestration_name,current_execution_id,created_at,updated_at)
              VALUES ('legacy-guards','AgePruning',6,now(),now());
@@ -351,7 +357,7 @@ async fn verify_age_pruning(upgrade: bool) {
              SELECT 'legacy-guards',n,1,'Event',
                  jsonb_build_object('type','OrchestrationContinuedAsNew')::text,to_timestamp(456)
              FROM generate_series(2,5) n;"
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -362,10 +368,10 @@ async fn verify_age_pruning(upgrade: bool) {
         );
         client = Client::new(store.clone());
         for _ in 0..2 {
-            let guarded: Vec<Option<i64>> = sqlx::query_scalar(&format!(
+            let guarded: Vec<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT (extract(epoch FROM completed_at)*1000)::bigint FROM {schema}.executions
                  WHERE instance_id='legacy-guards' ORDER BY execution_id"
-            ))
+            )))
             .fetch_all(store.pool())
             .await
             .unwrap();
@@ -387,10 +393,12 @@ async fn verify_age_pruning(upgrade: bool) {
                 Some(first_completed),
             );
             let mut tx = store.pool().begin().await.unwrap();
-            sqlx::query(&format!("SET LOCAL search_path TO {schema}, pg_temp"))
-                .execute(&mut *tx)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SET LOCAL search_path TO {schema}, pg_temp"
+            )))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
             sqlx::raw_sql(include_str!(
                 "../migrations/0027_continue_as_new_completed_at.sql"
             ))

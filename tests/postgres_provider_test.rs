@@ -11,7 +11,7 @@ use duroxide::provider_validation::{
 use duroxide::provider_validations::{race_replay, ProviderFactory};
 use duroxide::providers::Provider;
 use duroxide_pg::{PostgresProvider, ProviderConfig};
-use sqlx::{postgres::PgPoolOptions, Executor};
+use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
 static INIT_LOGGING: Once = Once::new();
@@ -61,14 +61,20 @@ async fn reset_schema(database_url: &str, schema_name: &str) {
 
         for table in tables {
             let qualified = format!("public.{table}");
-            pool.execute(format!("DROP TABLE IF EXISTS {qualified} CASCADE").as_str())
-                .await
-                .expect("Failed to drop table in public schema");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS {qualified} CASCADE"
+            )))
+            .execute(&pool)
+            .await
+            .expect("Failed to drop table in public schema");
         }
     } else {
-        pool.execute(format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE").as_str())
-            .await
-            .expect("Failed to drop validation schema");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema_name} CASCADE"
+        )))
+        .execute(&pool)
+        .await
+        .expect("Failed to drop validation schema");
     }
 }
 
@@ -163,7 +169,7 @@ impl ProviderFactory for PostgresProviderFactory {
         let query = format!(
             "UPDATE {schema}.history SET event_data = '{{\"garbage\": true}}' WHERE instance_id = $1"
         );
-        sqlx::query(&query)
+        sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(instance)
             .execute(&pool)
             .await
@@ -181,7 +187,7 @@ impl ProviderFactory for PostgresProviderFactory {
         let query = format!(
             "SELECT COALESCE(MAX(attempt_count), 0) FROM {schema}.orchestrator_queue WHERE instance_id = $1"
         );
-        let count: (i32,) = sqlx::query_as(&query)
+        let count: (i32,) = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(instance)
             .fetch_one(&pool)
             .await
