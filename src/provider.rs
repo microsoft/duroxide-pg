@@ -672,13 +672,17 @@ impl PostgresProvider {
                         continue;
                     }
                 }
-                // The rollback is already confirmed. A failed probe cannot
-                // establish space for another attempt with notifications.
-                Err(error) => warn!(
-                    target: "duroxide::providers::postgres",
-                    statement = sql, %error,
-                    "Cannot refresh the full NOTIFY queue; retrying without wakeups"
-                ),
+                Err(error) => {
+                    warn!(
+                        target: "duroxide::providers::postgres",
+                        statement = sql, %error,
+                        "NOTIFY usage probe failed; retrying without wakeups on another connection"
+                    );
+                    // Rollback was confirmed before this read-only probe.
+                    // Discard its connection before taking another pool slot.
+                    drop(conn.detach());
+                    conn = self.pool.acquire().await?;
+                }
             }
             break;
         }

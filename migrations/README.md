@@ -302,8 +302,11 @@ Only SQLSTATE `54000` from `PreCommit_Notify` starts recovery. Reading
 `pg_notification_queue_usage()` advances the queue tail. If space is available,
 the provider retries once with notifications. If the queue stays full, fills
 again, or the usage check fails, it makes one final attempt with a transaction-local
-setting that suppresses only the provider's wakeups. The stored procedure and
-its lock checks still run. Other errors follow the usual error handling.
+setting that suppresses only the provider's wakeups. A failed read-only probe
+causes the provider to discard that connection before acquiring one for the
+final attempt. A lost write or commit response does not establish rollback
+and does not trigger this recovery. The stored procedure and its lock checks
+still run.
 
 The queue is shared across the PostgreSQL cluster. If warnings persist, check
 the server logs for a listener holding up cleanup. Once it catches up or

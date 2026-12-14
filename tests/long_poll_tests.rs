@@ -1014,7 +1014,30 @@ async fn notification_upgrade_preserves_activation_and_limits_suppression_to_one
     .await
     .unwrap();
 
+    let states = || {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT c.relname::text, t.tgname::text, t.tgenabled::text
+             FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+             WHERE c.relnamespace = $1::regnamespace AND NOT t.tgisinternal
+               AND t.tgname LIKE 'trg_notify_%' ORDER BY c.relname, t.tgname",
+        )
+        .bind(&schema)
+        .fetch_all(&pool)
+    };
+    let before = states().await.unwrap();
+    assert_eq!(before.len(), 6);
+    for (_, name, state) in &before {
+        assert_eq!(
+            state,
+            if name == "trg_notify_worker_work" {
+                "O"
+            } else {
+                "D"
+            }
+        );
+    }
     let fixture = Fixture::with_schema(LongPollConfig::default(), schema.clone()).await;
+    assert_eq!(states().await.unwrap(), before);
     let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
         .await
         .unwrap();
@@ -1207,6 +1230,69 @@ async fn full_notification_queue_does_not_stop_queue_operations() -> anyhow::Res
         .delete_instances_atomic(&["session".into()], true)
         .await?;
     assert_eq!(deleted.queue_messages_deleted, 1);
+
+    // Pause this enqueue at the server, then stop polling it until the commit
+    // error is in the socket. Disconnect only that writer before the usage
+    // probe. Its one fallback must use a different connection.
+    {
+        let mut gate = writer.begin().await?;
+        sqlx::query(&format!(
+            "LOCK TABLE {}.worker_queue IN SHARE MODE",
+            fixture.schema
+        ))
+        .execute(&mut *gate)
+        .await?;
+        let enqueue = fixture
+            .provider
+            .enqueue_for_worker(activity("probe", None, None));
+        tokio::pin!(enqueue);
+        let blocked = async {
+            loop {
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "SELECT pid FROM pg_locks WHERE relation = $1::regclass AND NOT granted
+                       AND mode = 'RowExclusiveLock' AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(format!("{}.worker_queue", fixture.schema))
+                .fetch_optional(&mut *gate)
+                .await?;
+                if let Some(pid) = pid {
+                    return Ok::<_, sqlx::Error>(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let pid = tokio::select! {
+            result = &mut enqueue => panic!("enqueue bypassed the gate: {result:?}"),
+            pid = tokio::time::timeout(POLL, blocked) => pid??,
+        };
+        gate.rollback().await?;
+        tokio::time::timeout(POLL, async {
+            loop {
+                let killed: Option<bool> = sqlx::query_scalar(
+                    "SELECT pg_terminate_backend(pid, 3000) FROM pg_stat_activity
+                     WHERE pid = $1 AND state = 'idle' AND strpos(query, $2) > 0",
+                )
+                .bind(pid)
+                .bind(format!("{}.enqueue_worker_work", fixture.schema))
+                .fetch_optional(&mut *writer)
+                .await?;
+                if let Some(killed) = killed {
+                    assert!(killed);
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        tokio::time::timeout(POLL, enqueue).await??;
+        let rows: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {}.worker_queue WHERE instance_id = 'probe'",
+            fixture.schema
+        ))
+        .fetch_one(&mut *writer)
+        .await?;
+        assert_eq!(rows, 1);
+    }
     let usage: f64 = sqlx::query_scalar("SELECT pg_notification_queue_usage()")
         .fetch_one(&mut *writer)
         .await?;
