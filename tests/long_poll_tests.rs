@@ -1003,6 +1003,235 @@ async fn disabled_producer_wakes_verify_only_consumer() {
 }
 
 #[tokio::test]
+async fn notification_upgrade_preserves_activation_and_limits_suppression_to_one_transaction() {
+    let pool = harness::raw_pool(&database_url()).await;
+    let schema = schema_name();
+    harness::migrate_through(&pool, &schema, 30).await;
+    sqlx::query(&format!(
+        "ALTER TABLE {schema}.worker_queue ENABLE TRIGGER trg_notify_worker_work"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let fixture = Fixture::with_schema(LongPollConfig::default(), schema.clone()).await;
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .unwrap();
+    listener
+        .listen(&fixture.channel(Queue::Worker).await)
+        .await
+        .unwrap();
+    // Use one connection for both commits. A skipped write, a leaked setting,
+    // or a trigger disabled by the upgrade must not look like recovery.
+    sqlx::raw_sql(&format!(
+        "BEGIN;
+         SET LOCAL duroxide_pg.suppress_notifications = 'on';
+         INSERT INTO {schema}.worker_queue (work_item, visible_at, created_at)
+             VALUES ('first', to_timestamp(1), now());
+         COMMIT;
+         INSERT INTO {schema}.worker_queue (work_item, visible_at, created_at)
+             VALUES ('second', to_timestamp(2), now());"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let wake = tokio::time::timeout(POLL, listener.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake.payload(), "2000");
+    let rows: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT work_item FROM {schema}.worker_queue ORDER BY id"
+    ))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, ["first", "second"]);
+    drop(listener);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_limit_in_a_user_trigger_is_not_retried() {
+    let fixture = Fixture::enabled().await;
+    let schema = &fixture.schema;
+    // The sequence advances even on rollback. Any retry would succeed and
+    // mask this error, whose SQLSTATE and text match the server's queue error.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION {schema}.reject_first_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'too many notifications in the NOTIFY queue' USING ERRCODE = '54000';
+         END $$;
+         CREATE TRIGGER reject_first_insert BEFORE INSERT ON {schema}.worker_queue
+         FOR EACH ROW WHEN (NEW.id = 1) EXECUTE FUNCTION {schema}.reject_first_insert();"
+    ))
+    .execute(&fixture.control)
+    .await
+    .unwrap();
+    let item = activity("limit", None, None);
+    let error = fixture
+        .provider
+        .enqueue_for_worker(item.clone())
+        .await
+        .unwrap_err();
+    assert!(!error.is_retryable());
+    assert!(error.message.contains("too many notifications"));
+    assert!(Queue::Worker
+        .fetch(&fixture.provider, Duration::ZERO)
+        .await
+        .is_none());
+    fixture.provider.enqueue_for_worker(item).await.unwrap();
+    assert!(Queue::Worker
+        .fetch(&fixture.provider, Duration::ZERO)
+        .await
+        .is_some());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a private pg_virtualenv with max_notify_queue_pages=64; see migrations/README.md"]
+async fn full_notification_queue_does_not_stop_queue_operations() -> anyhow::Result<()> {
+    use duroxide::providers::ProviderAdmin;
+    use sqlx::Connection;
+    use std::path::PathBuf;
+
+    // The queue is cluster-wide. Never use DATABASE_URL or rely on schema isolation here.
+    let root = PathBuf::from(std::env::var("PG_CLUSTER_CONF_ROOT")?);
+    let version = std::env::var("PGVERSION")?;
+    assert!(root
+        .join(&version)
+        .join("regress/.by_pg_virtualenv")
+        .is_file());
+    let port: u16 = std::env::var("PGPORT")?.parse()?;
+    let url = format!("postgresql://127.0.0.1:{port}/postgres");
+    let control = PgPool::connect(&url).await?;
+    let mut writer = control.acquire().await?;
+    let (data, pages): (String, String) = sqlx::query_as(
+        "SELECT current_setting('data_directory'), current_setting('max_notify_queue_pages')",
+    )
+    .fetch_one(&mut *writer)
+    .await?;
+    let expected = root
+        .parent()
+        .unwrap()
+        .join("data")
+        .join(version)
+        .join("regress");
+    assert_eq!(PathBuf::from(data), expected);
+    assert_eq!(pages, "64");
+
+    let schema = schema_name();
+    let mut config = ProviderConfig::url(url);
+    config.schema_name = Some(schema.clone());
+    config.long_poll.enabled = true;
+    let worker = PostgresProvider::new_with_config(config.clone()).await?;
+    config.long_poll.enabled = false;
+    config.migration_policy = MigrationPolicy::VerifyOnly;
+    let fixture = Fixture {
+        provider: Arc::new(PostgresProvider::new_with_config(config).await?),
+        control,
+        schema,
+    };
+
+    let mut listener = fixture.control.acquire().await?;
+    sqlx::query("LISTEN blocker")
+        .execute(&mut *listener)
+        .await?;
+    let pin = listener.begin().await?;
+    // These distinct notifications each need a page. Even the aborted batch
+    // occupies space until the listener releases its position.
+    let error = sqlx::query(
+        "SELECT pg_notify('blocker', repeat('x', current_setting('block_size')::int * 3 / 4) || i)
+         FROM generate_series(1, 66) AS i",
+    )
+    .execute(&mut *writer)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("54000")
+    );
+
+    for queue in [Queue::Orchestration, Queue::Worker] {
+        queue.enqueue(&fixture, "pinned", None).await;
+        let claim = queue.fetch(&worker, Duration::ZERO).await.unwrap();
+        assert_eq!(claim.attempt, 1);
+        match queue {
+            Queue::Orchestration => {
+                worker
+                    .renew_orchestration_item_lock(&claim.token, LOCK * 2)
+                    .await?
+            }
+            Queue::Worker => worker.renew_work_item_lock(&claim.token, LOCK * 2).await?,
+        }
+        queue.abandon(&worker, &claim.token, None).await;
+        let next = queue.fetch(&worker, Duration::ZERO).await.unwrap();
+        assert_eq!(next.attempt, 2);
+        queue.ack(&worker, &next.token).await;
+        assert!(queue.fetch(&worker, Duration::ZERO).await.is_none());
+    }
+
+    let session = SessionFetchConfig {
+        owner_id: "owner".into(),
+        lock_timeout: LOCK,
+    };
+    fixture
+        .provider
+        .enqueue_for_worker(activity("session", Some("s"), None))
+        .await?;
+    let (_, token, _) = worker
+        .fetch_work_item(LOCK, Duration::ZERO, Some(&session), &TagFilter::Any)
+        .await?
+        .unwrap();
+    assert_eq!(
+        worker
+            .renew_session_lock(&["owner"], LOCK * 2, LOCK)
+            .await?,
+        1
+    );
+    let result = WorkItem::ActivityCompleted {
+        instance: "session".into(),
+        execution_id: 1,
+        id: 1,
+        result: "done".into(),
+    };
+    worker.ack_work_item(&token, Some(result.clone())).await?;
+    let (turn, _, _) = worker
+        .fetch_orchestration_item(LOCK, Duration::ZERO, None)
+        .await?
+        .unwrap();
+    assert_eq!(turn.messages, vec![result]);
+    let deleted = worker
+        .delete_instances_atomic(&["session".into()], true)
+        .await?;
+    assert_eq!(deleted.queue_messages_deleted, 1);
+    let usage: f64 = sqlx::query_scalar("SELECT pg_notification_queue_usage()")
+        .fetch_one(&mut *writer)
+        .await?;
+    assert_eq!(usage, 1.0);
+
+    let pool = worker.pool().clone();
+    drop(worker);
+    pool.close().await;
+    pin.rollback().await?;
+    sqlx::query("UNLISTEN *").execute(&mut *listener).await?;
+    drop(listener);
+    drop(writer);
+    // Don't read usage here: that would clear the stale tail before the provider could.
+    let mut observer = sqlx::postgres::PgListener::connect_with(&fixture.control).await?;
+    observer
+        .listen(&fixture.channel(Queue::Worker).await)
+        .await?;
+    Queue::Worker.enqueue(&fixture, "recovered", None).await;
+    tokio::time::timeout(POLL, observer.recv()).await??;
+    drop(observer);
+    fixture.cleanup().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn verify_only_listener_initializes_without_ddl() {
     let fixture = Fixture::enabled().await;
     let mut url = url::Url::parse(&database_url()).unwrap();

@@ -291,12 +291,43 @@ long-poll migration as `0027` must be recreated before using this sequence.
 Do not delete migration records or apply this draft over such a database that
 contains data you need to preserve.
 
+## Notification queue recovery (migration 0031)
+
+`0031` replaces the shared trigger function without enabling or disabling any
+triggers. Run `ApplyAll` before starting upgraded `VerifyOnly` providers.
+Older binaries cannot restart against a ledger containing `0031`.
+
+PostgreSQL checks notification capacity at commit, after the trigger returns.
+Only SQLSTATE `54000` from `PreCommit_Notify` starts recovery. Reading
+`pg_notification_queue_usage()` advances the queue tail. If space is available,
+the provider retries once with notifications. If the queue stays full, fills
+again, or the usage check fails, it makes one final attempt with a transaction-local
+setting that suppresses only the provider's wakeups. The stored procedure and
+its lock checks still run. Other errors follow the usual error handling.
+
+The queue is shared across the PostgreSQL cluster. If warnings persist, check
+the server logs for a listener holding up cleanup. Once it catches up or
+disconnects, `SELECT pg_catalog.pg_notification_queue_usage();` can clear a
+stale tail. The returned fraction is the usage *after* cleanup.
+
+## Testing long polling
+
 The provider validation harness can exercise either mode:
 
 ```sh
 cargo nextest run --test postgres_provider_test
 DUROXIDE_PG_TEST_LONG_POLL=true cargo nextest run --test postgres_provider_test
 cargo nextest run --test long_poll_tests
+```
+
+The queue-full regression deliberately exhausts a tiny notification queue.
+It requires a disposable PostgreSQL 17+ cluster created by `pg_virtualenv`
+and does not use `DATABASE_URL`:
+
+```sh
+pg_virtualenv -t -v 17 -o max_notify_queue_pages=64 \
+  cargo nextest run --test long_poll_tests --run-ignored ignored-only \
+  -E 'test(=full_notification_queue_does_not_stop_queue_operations)'
 ```
 
 The ignored two-phase-commit test additionally requires a disposable PostgreSQL

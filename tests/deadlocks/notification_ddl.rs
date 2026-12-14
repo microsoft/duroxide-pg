@@ -98,8 +98,9 @@ async fn notification_upgrade_retries_reverse_order_delete_contention() {
         let before_ledger = before["ledger"].as_array().unwrap();
         let after_ledger = after["ledger"].as_array().unwrap();
         assert_eq!(&after_ledger[..before_ledger.len()], before_ledger);
-        assert_eq!(after_ledger.len(), before_ledger.len() + 1);
-        assert_eq!(after_ledger.last().unwrap()["version"], 30);
+        assert_eq!(after_ledger.len(), before_ledger.len() + 2);
+        assert_eq!(after_ledger[before_ledger.len()]["version"], 30);
+        assert_eq!(after_ledger.last().unwrap()["version"], 31);
         assert!(after["worker"].is_null());
         assert!(after["orchestration"].is_null());
     })
@@ -148,8 +149,9 @@ async fn notification_migration_retries_only_transient_errors_and_rolls_back() {
                 let before_ledger = before["ledger"].as_array().unwrap();
                 let after_ledger = after["ledger"].as_array().unwrap();
                 assert_eq!(&after_ledger[..before_ledger.len()], before_ledger);
-                assert_eq!(after_ledger.len(), before_ledger.len() + 1);
-                assert_eq!(after_ledger.last().unwrap()["version"], 30);
+                assert_eq!(after_ledger.len(), before_ledger.len() + 2);
+                assert_eq!(after_ledger[before_ledger.len()]["version"], 30);
+                assert_eq!(after_ledger.last().unwrap()["version"], 31);
             }
         }).await;
     }
