@@ -7,7 +7,7 @@ migration bridge.
 | Executable | Core | Provider | SQLx |
 |---|---|---|---|
 | `legacy` | Registry `=0.2.1` | Registry `=0.2.0` | `=0.8.6` |
-| `candidate` | `0.3.0` | This checkout, `0.3.0` | `=0.9.1` |
+| `candidate` | `=0.3.0` | This checkout, `0.3.0` | `=0.9.1` |
 
 Use the repository's Rust toolchain and Bash, from the repository root.
 Set `DATABASE_URL` to an **owned disposable PostgreSQL database** with permission
