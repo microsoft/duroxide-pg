@@ -80,3 +80,21 @@ jobs:
         run: |
           cargo test --verbose
           DUROXIDE_PG_TEST_LONG_POLL=true cargo test --test postgres_provider_test --verbose
+
+      - name: Verify PostgreSQL driver upgrade and replay boundary
+        timeout-minutes: 15
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/duroxide_test
+        run: |
+          fixture=tests/fixtures/sqlx-upgrade
+          state="$(mktemp -d "$RUNNER_TEMP/sqlx-upgrade.XXXXXX")"
+          schema="sqlx_upgrade_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          mkdir "$state/evidence"
+          for role in legacy candidate; do
+            cargo fmt --manifest-path "$fixture/$role/Cargo.toml" -- --check
+            CARGO_TARGET_DIR="$state/$role-target" cargo build --manifest-path "$fixture/$role/Cargo.toml"
+          done
+          CARGO_TARGET_DIR="$state/legacy-target" cargo run --locked --manifest-path "$fixture/legacy/Cargo.toml" -- seed "$schema" "$state/evidence"
+          CARGO_TARGET_DIR="$state/candidate-target" cargo run --locked --manifest-path "$fixture/candidate/Cargo.toml" -- resume "$schema" "$state/evidence"
+          CARGO_TARGET_DIR="$state/legacy-target" cargo run --locked --manifest-path "$fixture/legacy/Cargo.toml" -- reject-new "$schema" "$state/evidence"
+          CARGO_TARGET_DIR="$state/candidate-target" cargo run --locked --manifest-path "$fixture/candidate/Cargo.toml" -- finish "$schema" "$state/evidence"

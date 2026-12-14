@@ -1699,11 +1699,11 @@ async fn test_session_cap_blocks_then_unblocks() {
     let first_finished = events
         .iter()
         .position(|e| *e == format!("{first}-finished"))
-        .expect(&format!("{first}-finished missing"));
+        .unwrap_or_else(|| panic!("{first}-finished missing"));
     let second_started_pos = events
         .iter()
         .position(|e| *e == format!("{second}-started"))
-        .expect(&format!("{second}-started missing"));
+        .unwrap_or_else(|| panic!("{second}-started missing"));
     assert!(
         first_finished < second_started_pos,
         "{second} should start only after {first} finishes. Event log: {events:?}"

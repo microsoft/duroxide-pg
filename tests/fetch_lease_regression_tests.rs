@@ -67,10 +67,12 @@ async fn raw_pool(database_url: &str) -> PgPool {
 }
 
 async fn drop_schema(pool: &PgPool, schema: &str) {
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-        .execute(pool)
-        .await
-        .expect("Failed to drop schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE"
+    )))
+    .execute(pool)
+    .await
+    .expect("Failed to drop schema");
 }
 
 async fn enqueue_start(provider: &PostgresProvider, instance: &str) {
@@ -95,11 +97,11 @@ async fn enqueue_start(provider: &PostgresProvider, instance: &str) {
 /// Remaining lease time in milliseconds for `lock_token`, measured against the
 /// database clock and against this process's clock. Negative means expired.
 async fn lease_remaining_ms(pool: &PgPool, schema: &str, lock_token: &str) -> (i64, i64) {
-    let (locked_until, db_now_ms): (i64, i64) = sqlx::query_as(&format!(
+    let (locked_until, db_now_ms): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT locked_until, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
            FROM {schema}.instance_locks
           WHERE lock_token = $1"
-    ))
+    )))
     .bind(lock_token)
     .fetch_one(pool)
     .await
@@ -222,9 +224,9 @@ async fn poison_ack(
 }
 
 async fn queued_messages(pool: &PgPool, schema: &str, instance: &str) -> i64 {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}.orchestrator_queue WHERE instance_id = $1"
-    ))
+    )))
     .bind(instance)
     .fetch_one(pool)
     .await
@@ -252,11 +254,11 @@ async fn stale_caller_timestamp_never_yields_an_expired_lease() {
         enqueue_start(&provider, &instance).await;
         // The message must be visible to the stale clock as well; otherwise the
         // procedure finds no candidate and the defect is not exercised.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {schema}.orchestrator_queue
                 SET visible_at = visible_at - INTERVAL '60 seconds'
               WHERE instance_id = $1"
-        ))
+        )))
         .bind(&instance)
         .execute(&pool)
         .await
@@ -266,12 +268,12 @@ async fn stale_caller_timestamp_never_yields_an_expired_lease() {
             Some((min, max)) => (Some(min), Some(max)),
             None => (None, None),
         };
-        let row: Option<(String, String, i32)> = sqlx::query_as(&format!(
+        let row: Option<(String, String, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT out_instance_id, out_lock_token, out_attempt_count
                FROM {schema}.fetch_orchestration_item(
                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT - $1,
                     $2, $3, $4)"
-        ))
+        )))
         .bind(STALE_MS)
         .bind(TIMEOUT_MS)
         .bind(min_packed)
@@ -299,16 +301,16 @@ async fn stale_caller_timestamp_never_yields_an_expired_lease() {
             -rust_remaining
         );
 
-        let queue_lease: i64 = sqlx::query_scalar(&format!(
+        let queue_lease: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT MIN(locked_until) FROM {schema}.orchestrator_queue WHERE lock_token = $1"
-        ))
+        )))
         .bind(&lock_token)
         .fetch_one(&pool)
         .await
         .expect("queue lease read failed");
-        let lock_lease: i64 = sqlx::query_scalar(&format!(
+        let lock_lease: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT locked_until FROM {schema}.instance_locks WHERE lock_token = $1"
-        ))
+        )))
         .bind(&lock_token)
         .fetch_one(&pool)
         .await
@@ -349,9 +351,9 @@ async fn hot_instance_contention_never_yields_an_expired_lease_and_poison_commit
     enqueue_start(&provider, &hot).await;
     // The message has already been attempted max_attempts times; the next
     // fetch returns attempt_count = max_attempts + 1 and must be poisoned.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {schema}.orchestrator_queue SET attempt_count = $2 WHERE instance_id = $1"
-    ))
+    )))
     .bind(&hot)
     .bind(MAX_ATTEMPTS as i32)
     .execute(&pool)

@@ -35,17 +35,19 @@ async fn pg_temp_pinned_last_does_not_shadow_unqualified_reference() {
     let mut conn = PgConnection::connect(&url).await.expect("connect");
 
     // Real object in the target schema, tagged so we can tell it apart.
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&mut conn)
         .await
         .expect("create schema");
-    sqlx::query(&format!("CREATE TABLE {schema}.widget (src text NOT NULL)"))
-        .execute(&mut conn)
-        .await
-        .expect("create schema table");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.widget (src text NOT NULL)"
+    )))
+    .execute(&mut conn)
+    .await
+    .expect("create schema table");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}.widget (src) VALUES ('schema')"
-    ))
+    )))
     .execute(&mut conn)
     .await
     .expect("seed schema table");
@@ -63,7 +65,7 @@ async fn pg_temp_pinned_last_does_not_shadow_unqualified_reference() {
     // (1) The runner's statement: pg_temp pinned last -> schema wins.
     let safe_stmt = format!("SET LOCAL search_path TO {schema}, pg_temp");
     let mut tx = conn.begin().await.expect("begin safe tx");
-    sqlx::query(&safe_stmt)
+    sqlx::query(sqlx::AssertSqlSafe(safe_stmt))
         .execute(&mut *tx)
         .await
         .expect("set safe search_path");
@@ -81,7 +83,7 @@ async fn pg_temp_pinned_last_does_not_shadow_unqualified_reference() {
     // (2) Legacy statement: pg_temp implicit first -> temp shadows the schema.
     let legacy_stmt = format!("SET LOCAL search_path TO {schema}");
     let mut tx = conn.begin().await.expect("begin legacy tx");
-    sqlx::query(&legacy_stmt)
+    sqlx::query(sqlx::AssertSqlSafe(legacy_stmt))
         .execute(&mut *tx)
         .await
         .expect("set legacy search_path");
@@ -98,7 +100,7 @@ async fn pg_temp_pinned_last_does_not_shadow_unqualified_reference() {
     );
 
     // Cleanup (temp table disappears with the session).
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&mut conn)
         .await
         .expect("drop schema");

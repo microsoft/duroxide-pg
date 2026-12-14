@@ -41,10 +41,12 @@ async fn concurrent_startup_migration_race() {
         .connect(&database_url)
         .await
         .expect("Failed to connect");
-    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
-        .execute(&pool)
-        .await
-        .expect("Failed to pre-create schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA IF NOT EXISTS {schema}"
+    )))
+    .execute(&pool)
+    .await
+    .expect("Failed to pre-create schema");
     drop(pool);
 
     let url1 = database_url.clone();
@@ -84,10 +86,12 @@ async fn concurrent_startup_migration_race_6_workers() {
         .connect(&database_url)
         .await
         .expect("Failed to connect");
-    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
-        .execute(&pool)
-        .await
-        .expect("Failed to pre-create schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA IF NOT EXISTS {schema}"
+    )))
+    .execute(&pool)
+    .await
+    .expect("Failed to pre-create schema");
     drop(pool);
 
     let mut handles = Vec::new();
@@ -104,7 +108,9 @@ async fn concurrent_startup_migration_race_6_workers() {
     let mut failure_messages = Vec::new();
 
     for (i, handle) in handles.into_iter().enumerate() {
-        let result = handle.await.expect(&format!("task {i} panicked"));
+        let result = handle
+            .await
+            .unwrap_or_else(|error| panic!("task {i} panicked: {error:?}"));
         match result {
             Ok(_) => success_count += 1,
             Err(e) => {

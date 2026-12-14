@@ -125,25 +125,25 @@ async fn worker_progress_migration_validates_prebuilt_index() {
 
         // Mark this and later migrations pending to preserve the ledger prefix.
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query(&format!("DROP INDEX {schema}.idx_worker_ready_order"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {schema}.idx_worker_ready_order")))
             .execute(&mut *tx)
             .await
             .unwrap();
         assert!(
-            sqlx::query(&format!("DELETE FROM {schema}._duroxide_migrations WHERE version >= 29"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {schema}._duroxide_migrations WHERE version >= 29")))
                 .execute(&mut *tx)
                 .await
                 .unwrap()
                 .rows_affected()
                 >= 1
         );
-        sqlx::query(&baseline_function).execute(&mut *tx).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(baseline_function)).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
 
         // A writer lets the concurrent build register its index, but prevents
         // its first scan. Timing out leaves a real invalid index behind.
         let mut writer = pool.begin().await.unwrap();
-        sqlx::query(&format!("LOCK TABLE {schema}.worker_queue IN ROW EXCLUSIVE MODE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("LOCK TABLE {schema}.worker_queue IN ROW EXCLUSIVE MODE")))
             .execute(&mut *writer)
             .await
             .unwrap();
@@ -155,7 +155,7 @@ async fn worker_progress_migration_validates_prebuilt_index() {
         let create_index = format!(
             "CREATE INDEX CONCURRENTLY idx_worker_ready_order ON {schema}.worker_queue (visible_at, id)"
         );
-        let error = sqlx::query(&create_index)
+        let error = sqlx::query(sqlx::AssertSqlSafe(create_index.as_str()))
             .execute(&mut *builder)
             .await
             .expect_err("the writer should block the concurrent index build");
@@ -170,7 +170,7 @@ async fn worker_progress_migration_validates_prebuilt_index() {
             "SELECT indexrelid::bigint, indisvalid FROM pg_catalog.pg_index
              WHERE indexrelid = '{schema}.idx_worker_ready_order'::regclass"
         );
-        let (_, valid): (i64, bool) = sqlx::query_as(&index_state).fetch_one(pool).await.unwrap();
+        let (_, valid): (i64, bool) = sqlx::query_as(sqlx::AssertSqlSafe(index_state.as_str())).fetch_one(pool).await.unwrap();
         assert!(!valid, "the failed concurrent build must leave an invalid index");
 
         let snapshot = format!(
@@ -183,7 +183,7 @@ async fn worker_progress_migration_validates_prebuilt_index() {
                           WHERE indexrelid = '{schema}.idx_worker_ready_order'::regclass)
             )"
         );
-        let before: serde_json::Value = sqlx::query_scalar(&snapshot).fetch_one(pool).await.unwrap();
+        let before: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(snapshot.as_str())).fetch_one(pool).await.unwrap();
         let error = match PostgresProvider::new_with_schema(&database_url, Some(&schema)).await {
             Ok(_) => panic!("migration must reject an invalid prebuilt index"),
             Err(error) => format!("{error:#}"),
@@ -192,27 +192,27 @@ async fn worker_progress_migration_validates_prebuilt_index() {
             error.contains("idx_worker_ready_order") && error.contains("invalid"),
             "expected an invalid-index error, got: {error}"
         );
-        let after: serde_json::Value = sqlx::query_scalar(&snapshot).fetch_one(pool).await.unwrap();
+        let after: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(snapshot.as_str())).fetch_one(pool).await.unwrap();
         assert_eq!(after, before, "rejected startup must not change durable or catalog state");
 
-        sqlx::query(&format!("DROP INDEX CONCURRENTLY {schema}.idx_worker_ready_order"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX CONCURRENTLY {schema}.idx_worker_ready_order")))
             .execute(&mut *builder)
             .await
             .unwrap();
-        sqlx::query(&create_index).execute(&mut *builder).await.unwrap();
-        let prebuilt: (i64, bool) = sqlx::query_as(&index_state).fetch_one(pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(create_index.as_str())).execute(&mut *builder).await.unwrap();
+        let prebuilt: (i64, bool) = sqlx::query_as(sqlx::AssertSqlSafe(index_state.as_str())).fetch_one(pool).await.unwrap();
         assert!(prebuilt.1, "the completed concurrent build must be valid");
         let _upgraded = PostgresProvider::new_with_schema(&database_url, Some(&schema))
             .await
             .expect("migration must accept the valid prebuilt index");
-        let reused: (i64, bool) = sqlx::query_as(&index_state).fetch_one(pool).await.unwrap();
+        let reused: (i64, bool) = sqlx::query_as(sqlx::AssertSqlSafe(index_state.as_str())).fetch_one(pool).await.unwrap();
         assert_eq!(reused, prebuilt, "migration must reuse the prebuilt index");
-        let after: serde_json::Value = sqlx::query_scalar(&snapshot).fetch_one(pool).await.unwrap();
+        let after: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(snapshot.as_str())).fetch_one(pool).await.unwrap();
         assert_eq!(after["queue"], before["queue"]);
         assert_eq!(after["function"], current_function);
-        let migration_name: String = sqlx::query_scalar(&format!(
+        let migration_name: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT name FROM {schema}._duroxide_migrations WHERE version = 29"
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();

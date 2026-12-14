@@ -68,9 +68,9 @@ async fn fetch_and_renew_serialize_before_taking_conflicting_row_locks() {
             let mut connection = PgConnection::connect(&renewal_database_url)
                 .await
                 .expect("failed to connect renewal session");
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {renewal_schema}.renew_orchestration_item_lock($1, $2, $3)"
-            ))
+            )))
             .bind(renewal_token)
             .bind(renew_now_ms)
             .bind(60_i64)
@@ -89,10 +89,10 @@ async fn fetch_and_renew_serialize_before_taking_conflicting_row_locks() {
                 .await
                 .expect("failed to connect fetch session");
             let _ = fetch_pid_tx.send(backend_pid(&mut connection).await);
-            sqlx::query_as::<_, (String, String)>(&format!(
+            sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
                 "SELECT out_instance_id, out_lock_token
                    FROM {fetch_schema}.fetch_orchestration_item($1, $2, NULL, NULL)"
-            ))
+            )))
             .bind(renew_now_ms + 120_000)
             .bind(30_000_i64)
             .fetch_optional(&mut connection)
@@ -246,7 +246,7 @@ async fn race_renewal_against_expired_view(view: ExpiredView) {
                 async move {
                     barrier.wait().await;
                     spin_for(renew_delay);
-                    let result = sqlx::query(&sql)
+                    let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                         .bind(&token)
                         .bind(renew_now)
                         .bind(5_i64)
@@ -263,11 +263,12 @@ async fn race_renewal_against_expired_view(view: ExpiredView) {
                 async move {
                     barrier.wait().await;
                     spin_for(fetch_delay);
-                    let result = sqlx::query_as::<_, (String, String)>(&sql)
-                        .bind(other_now)
-                        .bind(30_000_i64)
-                        .fetch_optional(&mut connection)
-                        .await;
+                    let result =
+                        sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
+                            .bind(other_now)
+                            .bind(30_000_i64)
+                            .fetch_optional(&mut connection)
+                            .await;
                     (connection, result)
                 }
             });
@@ -315,9 +316,9 @@ async fn race_renewal_against_expired_view(view: ExpiredView) {
             }
 
             for table in ["orchestrator_queue", "instance_locks"] {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {schema}.{table} WHERE instance_id = $1"
-                ))
+                )))
                 .bind(&instance)
                 .execute(&pool)
                 .await

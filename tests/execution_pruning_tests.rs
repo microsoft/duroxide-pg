@@ -20,7 +20,7 @@ async fn provider() -> (Arc<PostgresProvider>, String) {
 }
 
 async fn cleanup(provider: &PostgresProvider, schema: &str) {
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(provider.pool())
         .await
         .unwrap();
@@ -30,7 +30,7 @@ async fn cleanup(provider: &PostgresProvider, schema: &str) {
 #[tokio::test]
 async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
     let (provider, schema) = provider().await;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}.instances
              (instance_id,orchestration_name,current_execution_id,created_at,updated_at)
          SELECT 'a'||lpad(n::text,4,'0'),'test',1,now(),now() FROM generate_series(1,1500) n;
@@ -45,10 +45,10 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
              to_timestamp(0),CASE WHEN n<1201 THEN to_timestamp(1) END FROM generate_series(1,1201) n;
          INSERT INTO {schema}.history(instance_id,execution_id,event_id,event_type,event_data,created_at)
          SELECT instance_id,execution_id,1,'Event','{{}}',now() FROM {schema}.executions;"
-    )).execute(provider.pool()).await.unwrap();
+    ))).execute(provider.pool()).await.unwrap();
     let sql = format!("SELECT * FROM {schema}.prune_executions_batch($1,$2,$3,$4)");
     let mut hostile = provider.pool().begin().await.unwrap();
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "UPDATE {schema}.instances SET current_execution_id=2 WHERE instance_id='a0001';
          INSERT INTO {schema}.executions(instance_id,execution_id,status,started_at)
          VALUES ('a0001',2,'Running',to_timestamp(1));
@@ -58,7 +58,7 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
          CREATE TEMP TABLE type_anchor(id int);
          CREATE DOMAIN pg_temp.text AS pg_catalog.text CHECK (false);
          SAVEPOINT trap_probe;"
-    ))
+    )))
     .execute(&mut *hostile)
     .await
     .unwrap();
@@ -71,7 +71,7 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
         .execute(&mut *hostile)
         .await
         .unwrap();
-    let first: BatchResult = sqlx::query_as(&sql)
+    let first: BatchResult = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind("")
         .bind(0i64)
         .bind(2000i64)
@@ -82,18 +82,18 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
     assert_eq!(first, (Some("a0999".into()), Some(1), 1000, 1, 1));
     hostile.rollback().await.unwrap();
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {schema}.reject_prune() RETURNS trigger LANGUAGE plpgsql AS $fn$
          BEGIN IF OLD.instance_id='z' AND OLD.execution_id=3 THEN
              RAISE EXCEPTION 'intentional batch failure';
          END IF; RETURN OLD; END $fn$;
          CREATE TRIGGER reject_prune BEFORE DELETE ON {schema}.executions
          FOR EACH ROW EXECUTE FUNCTION {schema}.reject_prune();"
-    ))
+    )))
     .execute(provider.pool())
     .await
     .unwrap();
-    let error = sqlx::query(&sql)
+    let error = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind("a1000")
         .bind(1i64)
         .bind(2000i64)
@@ -102,9 +102,9 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("intentional batch failure"));
-    let counts: (i64, i64) = sqlx::query_as(&format!(
+    let counts: (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT count(*) FROM {schema}.executions), (SELECT count(*) FROM {schema}.history)"
-    ))
+    )))
     .fetch_one(provider.pool())
     .await
     .unwrap();
@@ -113,12 +113,14 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
         (2701, 2701),
         "no partial deletion may survive a failed batch"
     );
-    sqlx::query(&format!("DROP TRIGGER reject_prune ON {schema}.executions"))
-        .execute(provider.pool())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER reject_prune ON {schema}.executions"
+    )))
+    .execute(provider.pool())
+    .await
+    .unwrap();
 
-    let second: BatchResult = sqlx::query_as(&sql)
+    let second: BatchResult = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind("a1000")
         .bind(1i64)
         .bind(2000i64)
@@ -127,7 +129,7 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
         .await
         .unwrap();
     assert_eq!(second, (Some("z".into()), Some(500), 1000, 500, 500));
-    let third: BatchResult = sqlx::query_as(&sql)
+    let third: BatchResult = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind("z")
         .bind(500i64)
         .bind(2000i64)
@@ -136,7 +138,7 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
         .await
         .unwrap();
     assert_eq!(third, (Some("z".into()), Some(1201), 701, 700, 700));
-    let empty: BatchResult = sqlx::query_as(&sql)
+    let empty: BatchResult = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind("z")
         .bind(1201i64)
         .bind(2000i64)
@@ -150,7 +152,7 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
         "Running"
     );
     for invalid_limit in [0, 1001] {
-        let error = sqlx::query(&sql)
+        let error = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind("")
             .bind(0i64)
             .bind(2000i64)
@@ -169,7 +171,7 @@ async fn batch_pruning_bounds_scanned_keys_and_rolls_back_atomically() {
 #[tokio::test]
 async fn batch_pruning_independently_protects_ineligible_executions() {
     let (provider, schema) = provider().await;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}.instances
              (instance_id, orchestration_name, current_execution_id, created_at, updated_at)
          VALUES ('eligibility', 'test', 6, to_timestamp(0), to_timestamp(0));
@@ -186,7 +188,7 @@ async fn batch_pruning_independently_protects_ineligible_executions() {
              (instance_id, execution_id, event_id, event_type, event_data, created_at)
          SELECT 'eligibility', n, 1, 'Event', '{{}}', to_timestamp(0)
          FROM generate_series(1, 7) n;"
-    ))
+    )))
     .execute(provider.pool())
     .await
     .unwrap();
@@ -196,15 +198,16 @@ async fn batch_pruning_independently_protects_ineligible_executions() {
            USING (instance_id, execution_id)
          WHERE e.execution_id <> 5 ORDER BY e.execution_id, h.event_id"
     );
-    let before: Vec<(i64, serde_json::Value, serde_json::Value)> = sqlx::query_as(&protected_sql)
-        .fetch_all(provider.pool())
-        .await
-        .unwrap();
+    let before: Vec<(i64, serde_json::Value, serde_json::Value)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(protected_sql.as_str()))
+            .fetch_all(provider.pool())
+            .await
+            .unwrap();
     assert_eq!(before.len(), 6);
     let sql = format!("SELECT * FROM {schema}.prune_executions_batch($1, $2, 2000, 1)");
     let mut cursor = (String::new(), 0i64);
     for expected_id in 1..=7 {
-        let result: BatchResult = sqlx::query_as(&sql)
+        let result: BatchResult = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&cursor.0)
             .bind(cursor.1)
             .fetch_one(provider.pool())
@@ -224,10 +227,11 @@ async fn batch_pruning_independently_protects_ineligible_executions() {
         );
         cursor = (result.0.unwrap(), result.1.unwrap());
     }
-    let after: Vec<(i64, serde_json::Value, serde_json::Value)> = sqlx::query_as(&protected_sql)
-        .fetch_all(provider.pool())
-        .await
-        .unwrap();
+    let after: Vec<(i64, serde_json::Value, serde_json::Value)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(protected_sql.as_str()))
+            .fetch_all(provider.pool())
+            .await
+            .unwrap();
     assert_eq!(
         after, before,
         "protected executions and histories must not change"

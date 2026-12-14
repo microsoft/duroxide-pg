@@ -3,11 +3,13 @@
 
 use anyhow::{Context, Result};
 use include_dir::{include_dir, Dir};
-use sqlx::{pool::PoolConnection, Connection, PgPool, Postgres};
+use sqlx::{pool::PoolConnection, AssertSqlSafe, Connection, PgPool, Postgres};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
+
+use crate::provider::validate_schema_name;
 
 // Touch this module when adding embedded files so incremental builds see them. Latest: 0030.
 static MIGRATIONS: Dir = include_dir!("$CARGO_MANIFEST_DIR/migrations");
@@ -52,6 +54,11 @@ struct Migration {
 }
 
 /// Migration runner that handles schema-qualified migrations
+///
+/// The pool must be a SQLx 0.9 [`PgPool`]; SQLx 0.8 pools are not interchangeable.
+/// Schema names must match `[A-Za-z_][A-Za-z0-9_]*`. Construction is infallible;
+/// [`Self::migrate`] and [`Self::verify`] reject invalid names before acquiring
+/// a connection or issuing SQL.
 pub struct MigrationRunner {
     pool: Arc<PgPool>,
     schema_name: String,
@@ -72,6 +79,9 @@ impl Drop for MigrationConnection {
 
 impl MigrationRunner {
     /// Create a new migration runner
+    ///
+    /// Does not access the database or validate the schema name. Validation
+    /// occurs when [`Self::migrate`] or [`Self::verify`] is called.
     pub fn new(pool: Arc<PgPool>, schema_name: String) -> Self {
         Self { pool, schema_name }
     }
@@ -122,11 +132,16 @@ impl MigrationRunner {
     }
 
     /// Run all pending migrations
+    ///
+    /// Returns an error before database access if the schema name does not
+    /// match `[A-Za-z_][A-Za-z0-9_]*`.
     pub async fn migrate(&self) -> Result<()> {
         self.migrate_with_notifications(false).await
     }
 
     pub(crate) async fn migrate_with_notifications(&self, notifications: bool) -> Result<()> {
+        validate_schema_name(&self.schema_name)?;
+
         // Cancellation or failed unlocking must not return a session lock to the pool.
         let mut guard = MigrationConnection {
             connection: self.pool.acquire().await?,
@@ -161,6 +176,8 @@ impl MigrationRunner {
     ///
     /// Returns an error if the `_duroxide_migrations` table is missing in
     /// `schema_name` or if any bundled migration version is absent from it.
+    /// A schema name outside `[A-Za-z_][A-Za-z0-9_]*` is rejected before
+    /// acquiring a connection or issuing SQL.
     ///
     /// Intended for processes that must not perform DDL (e.g. application
     /// backends, where a separately privileged worker is responsible for
@@ -170,6 +187,8 @@ impl MigrationRunner {
     }
 
     pub(crate) async fn verify_with_notifications(&self, notifications: bool) -> Result<()> {
+        validate_schema_name(&self.schema_name)?;
+
         let mut conn = self.pool.acquire().await?;
         let conn = &mut *conn;
 
@@ -269,18 +288,18 @@ impl MigrationRunner {
                     // Match acknowledgments, but bound every wait because admin
                     // deletion can acquire the queue locks in the opposite order.
                     for table in ["worker_queue", "orchestrator_queue", "sessions"] {
-                        sqlx::query(&format!(
+                        sqlx::query(AssertSqlSafe(format!(
                             "LOCK TABLE {}.{table} IN SHARE ROW EXCLUSIVE MODE",
                             self.schema_name,
-                        ))
+                        )))
                         .execute(&mut *tx)
                         .await?;
                     }
                     for (table, trigger) in NOTIFICATION_TRIGGERS {
-                        sqlx::query(&format!(
+                        sqlx::query(AssertSqlSafe(format!(
                             "ALTER TABLE {}.{table} ENABLE TRIGGER {trigger}",
                             self.schema_name,
-                        ))
+                        )))
                         .execute(&mut *tx)
                         .await?;
                     }
@@ -529,9 +548,12 @@ impl MigrationRunner {
     async fn migrate_inner(&self, conn: &mut sqlx::postgres::PgConnection) -> Result<()> {
         let schema_exists = self.check_schema_exists(conn).await?;
         if !schema_exists && self.schema_name != "public" {
-            sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", self.schema_name))
-                .execute(&mut *conn)
-                .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE SCHEMA IF NOT EXISTS {}",
+                self.schema_name
+            )))
+            .execute(&mut *conn)
+            .await?;
         }
 
         // Load migrations from filesystem
@@ -631,7 +653,7 @@ impl MigrationRunner {
     /// Ensure migration tracking table exists
     async fn ensure_migration_table(&self, conn: &mut sqlx::postgres::PgConnection) -> Result<()> {
         // Create migration table in the target schema
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             r#"
             CREATE TABLE IF NOT EXISTS {}._duroxide_migrations (
                 version BIGINT PRIMARY KEY,
@@ -640,7 +662,7 @@ impl MigrationRunner {
             )
             "#,
             self.schema_name
-        ))
+        )))
         .execute(&mut *conn)
         .await?;
 
@@ -685,10 +707,10 @@ impl MigrationRunner {
         &self,
         conn: &mut sqlx::postgres::PgConnection,
     ) -> Result<Vec<i64>> {
-        let versions: Vec<i64> = sqlx::query_scalar(&format!(
+        let versions: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT version FROM {}._duroxide_migrations ORDER BY version",
             self.schema_name
-        ))
+        )))
         .fetch_all(&mut *conn)
         .await?;
 
@@ -800,7 +822,7 @@ impl MigrationRunner {
     /// `search_path`. This is defense-in-depth (CVE-2018-1058); `pg_catalog` is left
     /// unlisted so PostgreSQL keeps it implicitly first.
     ///
-    /// `schema_name` is validated at provider construction
+    /// `schema_name` is validated at migration and verification entry
     /// (`^[A-Za-z_][A-Za-z0-9_]*$`), so direct interpolation here is safe.
     fn migration_search_path_stmt(schema_name: &str) -> String {
         format!("SET LOCAL search_path TO {schema_name}, pg_temp")
@@ -866,7 +888,7 @@ impl MigrationRunner {
         let result =
             async {
                 sqlx::query(DDL_LOCK_TIMEOUT_SQL).execute(&mut *tx).await?;
-                sqlx::query(&Self::migration_search_path_stmt(&self.schema_name))
+                sqlx::query(AssertSqlSafe(Self::migration_search_path_stmt(&self.schema_name)))
                     .execute(&mut *tx)
                     .await?;
                 for (idx, statement) in statements.iter().enumerate() {
@@ -877,7 +899,7 @@ impl MigrationRunner {
                             statements.len(),
                             &statement.chars().take(50).collect::<String>()
                         );
-                        sqlx::query(statement)
+                        sqlx::query(AssertSqlSafe(statement.as_str()))
                             .execute(&mut *tx)
                             .await
                             .map_err(|error| {
@@ -890,10 +912,10 @@ impl MigrationRunner {
                     }
                 }
 
-                sqlx::query(&format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "INSERT INTO {}._duroxide_migrations (version, name) VALUES ($1, $2)",
                     self.schema_name
-                ))
+                )))
                 .bind(migration.version)
                 .bind(&migration.name)
                 .execute(&mut *tx)
@@ -956,7 +978,7 @@ mod tests {
             results.push((pid, unlocked));
         }
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&mut control)
             .await
             .unwrap();
@@ -988,7 +1010,7 @@ mod tests {
         let mut control = sqlx::PgConnection::connect(&url).await.unwrap();
         let schema = format!("lost_migration_lock_{}", uuid::Uuid::new_v4().simple());
         let runner = MigrationRunner::new(Arc::new(pool.clone()), schema.clone());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&mut control)
             .await
             .unwrap();
@@ -999,12 +1021,12 @@ mod tests {
             .map(|m| m.version)
             .collect();
         let last = versions.last().unwrap();
-        sqlx::Executor::execute(&mut control, format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE FUNCTION {schema}.release_lock_early() RETURNS TRIGGER LANGUAGE plpgsql AS $$
              BEGIN PERFORM pg_advisory_unlock_all(); RETURN NEW; END $$;
              CREATE TRIGGER release_lock_early AFTER INSERT ON {schema}._duroxide_migrations
              FOR EACH ROW WHEN (NEW.version = {last}) EXECUTE FUNCTION {schema}.release_lock_early();"
-        ).as_str()).await.unwrap();
+        ))).execute(&mut control).await.unwrap();
         let before: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&pool)
             .await
@@ -1024,7 +1046,7 @@ mod tests {
             .await
             .unwrap();
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&mut control)
             .await
             .unwrap();
@@ -1124,10 +1146,12 @@ mod tests {
             .await
             .unwrap();
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-            .execute(&mut control)
-            .await
-            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE"
+        )))
+        .execute(&mut control)
+        .await
+        .unwrap();
         waiting.expect("migration must reach the advisory-lock wait");
         exited.expect("the cancelled session must exit rather than keep its advisory lock");
         assert_ne!(after, before);
@@ -1156,7 +1180,7 @@ mod tests {
         let schema = format!("migration_error_{}", uuid::Uuid::new_v4().simple());
         let runner = MigrationRunner::new(Arc::new(pool.clone()), schema.clone());
         let mut connection = pool.acquire().await.unwrap();
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&mut *connection)
             .await
             .unwrap();
@@ -1189,7 +1213,7 @@ mod tests {
                 'history', (SELECT jsonb_agg(to_jsonb(h) ORDER BY id) FROM {schema}.history_probe h),
                 'function', pg_get_functiondef('{schema}.validate_history_probe()'::regprocedure))"
         );
-        let before: serde_json::Value = sqlx::query_scalar(&snapshot)
+        let before: serde_json::Value = sqlx::query_scalar(AssertSqlSafe(snapshot.as_str()))
             .fetch_one(&mut *connection)
             .await
             .unwrap();
@@ -1205,20 +1229,22 @@ mod tests {
             .apply_migration(&mut connection, &invalid)
             .await
             .unwrap_err();
-        let after: serde_json::Value = sqlx::query_scalar(&snapshot)
+        let after: serde_json::Value = sqlx::query_scalar(AssertSqlSafe(snapshot.as_str()))
             .fetch_one(&mut *connection)
             .await
             .unwrap();
-        sqlx::query(&format!("UPDATE {schema}.history_probe SET valid = true"))
-            .execute(&mut *connection)
-            .await
-            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {schema}.history_probe SET valid = true"
+        )))
+        .execute(&mut *connection)
+        .await
+        .unwrap();
         runner
             .apply_migration(&mut connection, &invalid)
             .await
             .unwrap();
         let versions = runner.get_applied_versions(&mut connection).await.unwrap();
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&mut *connection)
             .await
             .unwrap();
@@ -1287,9 +1313,9 @@ mod tests {
             ("40P01", "simulated migration deadlock"),
             ("55P03", "simulated migration lock timeout"),
         ] {
-            let error = sqlx::query(&format!(
+            let error = sqlx::query(AssertSqlSafe(format!(
                 "DO $$ BEGIN RAISE EXCEPTION '{message}' USING ERRCODE = '{code}'; END $$"
-            ))
+            )))
             .execute(&pool)
             .await
             .unwrap_err();

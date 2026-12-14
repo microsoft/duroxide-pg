@@ -61,7 +61,7 @@ pub async fn raw_pool(database_url: &str) -> PgPool {
 }
 
 pub async fn migrate_through(pool: &PgPool, schema: &str, last_version: i64) {
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(pool)
         .await
         .unwrap();
@@ -78,16 +78,18 @@ pub async fn migrate_through(pool: &PgPool, schema: &str, last_version: i64) {
             break;
         }
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query(&format!("SET LOCAL search_path TO {schema}, pg_temp"))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL search_path TO {schema}, pg_temp"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::Executor::execute(&mut *tx, file.contents_utf8().unwrap())
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {schema}._duroxide_migrations(version, name) VALUES ($1, $2)"
-        ))
+        )))
         .bind(version)
         .bind(name)
         .execute(&mut *tx)
@@ -115,7 +117,7 @@ where
 
     let pool = raw_pool(&database_url()).await;
     let drop_sql = format!("DROP SCHEMA IF EXISTS {schema} CASCADE");
-    let drop = sqlx::query(&drop_sql).execute(&pool);
+    let drop = sqlx::query(sqlx::AssertSqlSafe(drop_sql)).execute(&pool);
     match tokio::time::timeout(STEP_TIMEOUT, drop).await {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => eprintln!("failed to drop test schema {schema}: {error}"),
@@ -191,9 +193,9 @@ pub fn spawn_sql_renewal(
 ) -> JoinHandle<Result<(), sqlx::Error>> {
     tokio::spawn(async move {
         let mut connection = PgConnection::connect(&database_url).await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {schema}.renew_orchestration_item_lock($1, $2, $3)"
-        ))
+        )))
         .bind(token)
         .bind(now_ms())
         .bind(extend_secs)
@@ -222,9 +224,9 @@ pub async fn sql_ack(
     token: &str,
     history: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {schema}.ack_orchestration_item($1, $2, $3, $4, $5, $6, $7, $8)"
-    ))
+    )))
     .bind(token)
     .bind(now_ms())
     .bind(1_i64)
@@ -269,10 +271,10 @@ pub async fn sql_fetch(
     now_ms: i64,
     lock_timeout_ms: i64,
 ) -> Result<Option<(String, String)>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT out_instance_id, out_lock_token
            FROM {schema}.fetch_orchestration_item($1, $2, NULL, NULL)"
-    ))
+    )))
     .bind(now_ms)
     .bind(lock_timeout_ms)
     .fetch_optional(connection)
@@ -334,9 +336,9 @@ pub async fn pause_history_inserts(
 
 /// Number of committed history rows of the instance.
 pub async fn history_len(pool: &PgPool, schema: &str, instance: &str) -> i64 {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {schema}.history WHERE instance_id = $1"
-    ))
+    )))
     .bind(instance)
     .fetch_one(pool)
     .await
@@ -345,9 +347,9 @@ pub async fn history_len(pool: &PgPool, schema: &str, instance: &str) -> i64 {
 
 /// Number of worker_queue rows of the instance.
 pub async fn worker_queue_len(pool: &PgPool, schema: &str, instance: &str) -> i64 {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {schema}.worker_queue WHERE instance_id = $1"
-    ))
+    )))
     .bind(instance)
     .fetch_one(pool)
     .await
@@ -376,9 +378,9 @@ impl Lease {
 }
 
 pub async fn read_lease(pool: &PgPool, schema: &str, instance: &str) -> Option<Lease> {
-    let row: Option<(String, i64)> = sqlx::query_as(&format!(
+    let row: Option<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT lock_token, locked_until FROM {schema}.instance_locks WHERE instance_id = $1"
-    ))
+    )))
     .bind(instance)
     .fetch_optional(pool)
     .await
@@ -398,10 +400,10 @@ pub async fn read_queue(
     schema: &str,
     instance: &str,
 ) -> Vec<(Option<String>, Option<i64>)> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT lock_token, locked_until FROM {schema}.orchestrator_queue
           WHERE instance_id = $1 ORDER BY id"
-    ))
+    )))
     .bind(instance)
     .fetch_all(pool)
     .await
@@ -411,9 +413,9 @@ pub async fn read_queue(
 /// The instance lease deadline as seen by `connection`, including changes it
 /// has not committed.
 pub async fn deadline_in(connection: &mut PgConnection, schema: &str, instance: &str) -> i64 {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT locked_until FROM {schema}.instance_locks WHERE instance_id = $1"
-    ))
+    )))
     .bind(instance)
     .fetch_one(connection)
     .await
@@ -424,9 +426,9 @@ pub async fn deadline_in(connection: &mut PgConnection, schema: &str, instance: 
 /// `instance_locks` row. Takes and releases the lock with NOWAIT, so it never
 /// waits.
 pub async fn instance_lock_row_is_held(pool: &PgPool, schema: &str, instance: &str) -> bool {
-    let probe = sqlx::query_scalar::<_, i32>(&format!(
+    let probe = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM {schema}.instance_locks WHERE instance_id = $1 FOR UPDATE NOWAIT"
-    ))
+    )))
     .bind(instance)
     .fetch_optional(pool)
     .await;
@@ -572,7 +574,7 @@ pub async fn install_pause_trigger_when(
     gate_key: i64,
 ) {
     let row = if event == "DELETE" { "OLD" } else { "NEW" };
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {schema}.pause_for_test()
          RETURNS trigger
          LANGUAGE plpgsql
@@ -585,15 +587,15 @@ pub async fn install_pause_trigger_when(
              RETURN {row};
          END;
          $function$"
-    ))
+    )))
     .execute(pool)
     .await
     .expect("failed to create pause function");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TRIGGER pause_for_test
          AFTER {event} ON {schema}.{table}
          FOR EACH ROW EXECUTE FUNCTION {schema}.pause_for_test()"
-    ))
+    )))
     .execute(pool)
     .await
     .expect("failed to create pause trigger");

@@ -107,10 +107,12 @@ pub async fn cleanup_schema(schema_name: &str) {
         .await
         .expect("Failed to connect to database for schema cleanup");
 
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
-        .execute(&pool)
-        .await
-        .expect("Failed to drop test schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema_name} CASCADE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("Failed to drop test schema");
 }
 
 /// Test helper to create a new orchestration instance with initial history.

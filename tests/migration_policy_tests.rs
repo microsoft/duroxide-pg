@@ -11,9 +11,10 @@
 //! 3. `MigrationPolicy::VerifyOnly` returns an error against an uninitialized
 //!    schema, without creating any objects.
 
-use duroxide_pg::{MigrationPolicy, PostgresProvider, ProviderConfig};
+use duroxide_pg::{migrations::MigrationRunner, MigrationPolicy, PostgresProvider, ProviderConfig};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
+use std::sync::Arc;
 
 fn get_database_url() -> String {
     dotenvy::dotenv().ok();
@@ -32,10 +33,12 @@ async fn drop_schema(schema_name: &str) {
         .connect(&get_database_url())
         .await
         .expect("connect for cleanup");
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
-        .execute(&pool)
-        .await
-        .expect("drop schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema_name} CASCADE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("drop schema");
 }
 
 async fn schema_exists(schema_name: &str) -> bool {
@@ -52,6 +55,147 @@ async fn schema_exists(schema_name: &str) -> bool {
     .await
     .expect("query schema existence");
     row.get::<bool, _>("e")
+}
+
+async fn check_direct_runner_validation_before_acquire(verify: bool) {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .expect("parse unused connection URL");
+    pool.close().await;
+    let pool = Arc::new(pool);
+
+    for schema in ["", "1schema", "schema$legacy"] {
+        let runner = MigrationRunner::new(pool.clone(), schema.to_string());
+        let result = if verify {
+            runner.verify().await
+        } else {
+            runner.migrate().await
+        };
+        let error = result.expect_err("invalid schema must be rejected");
+        assert!(
+            error.to_string().contains("Invalid schema_name"),
+            "schema validation must precede pool acquisition: {error:#}"
+        );
+        assert!(error.downcast_ref::<sqlx::Error>().is_none());
+    }
+
+    let runner = MigrationRunner::new(pool, "valid_schema_1".to_string());
+    let result = if verify {
+        runner.verify().await
+    } else {
+        runner.migrate().await
+    };
+    let error = result.expect_err("valid schema must reach the closed pool");
+    assert!(
+        matches!(
+            error.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::PoolClosed)
+        ),
+        "the original pool error must propagate: {error:#}"
+    );
+}
+
+#[tokio::test]
+async fn direct_runner_migrate_validates_schema_before_acquire() {
+    check_direct_runner_validation_before_acquire(false).await;
+}
+
+#[tokio::test]
+async fn direct_runner_verify_validates_schema_before_acquire() {
+    check_direct_runner_validation_before_acquire(true).await;
+}
+
+async fn migration_state(pool: &sqlx::PgPool, schema: &str) -> serde_json::Value {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT jsonb_build_object(
+            'ledger', (SELECT jsonb_agg(to_jsonb(m) ORDER BY version)
+                       FROM {schema}._duroxide_migrations m),
+            'functions', (SELECT jsonb_agg(pg_get_functiondef(p.oid) ORDER BY p.oid)
+                          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                          WHERE n.nspname = $1))"
+    )))
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("snapshot migration ledger and stored definitions")
+}
+
+async fn check_direct_runner_rejection_preserves_state(verify: bool) {
+    let schema = get_test_schema();
+    let provider = PostgresProvider::new_with_schema(&get_database_url(), Some(&schema))
+        .await
+        .expect("bootstrap valid schema");
+    let pool = provider.pool();
+    let runner = MigrationRunner::new(Arc::new(pool.clone()), schema.clone());
+    let before = migration_state(pool, &schema).await;
+    assert!(!before["ledger"]
+        .as_array()
+        .expect("populated ledger")
+        .is_empty());
+    assert!(!before["functions"]
+        .as_array()
+        .expect("stored definitions")
+        .is_empty());
+    runner.migrate().await.expect("valid direct migration");
+    runner.verify().await.expect("valid direct verification");
+    assert_eq!(
+        migration_state(pool, &schema).await,
+        before,
+        "up-to-date valid migration and verification must preserve state"
+    );
+
+    // PostgreSQL accepts '$' here, but the provider's identifier allowlist does not.
+    let invalid_schema = format!("{schema}$legacy");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER SCHEMA {schema} RENAME TO {invalid_schema}"
+    )))
+    .execute(pool)
+    .await
+    .expect("rename test-owned schema");
+    let before = migration_state(pool, &invalid_schema).await;
+    let runner = MigrationRunner::new(Arc::new(pool.clone()), invalid_schema.clone());
+    let result = if verify {
+        runner.verify().await
+    } else {
+        runner.migrate().await
+    };
+    let after = migration_state(pool, &invalid_schema).await;
+    println!(
+        "direct_runner_state_snapshot={}",
+        serde_json::json!({
+            "schema": invalid_schema,
+            "verify": verify,
+            "before": before,
+            "after": after,
+        })
+    );
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER SCHEMA {invalid_schema} RENAME TO {schema}"
+    )))
+    .execute(pool)
+    .await
+    .expect("restore test-owned schema name");
+    drop_schema(&schema).await;
+
+    let error = result.expect_err("direct runner must reject a name outside the allowlist");
+    assert!(
+        error.to_string().contains("Invalid schema_name"),
+        "expected the schema validation error, got: {error:#}"
+    );
+    assert_eq!(
+        after, before,
+        "rejected startup must preserve the ledger and every function"
+    );
+}
+
+#[tokio::test]
+async fn direct_runner_migrate_rejection_preserves_state() {
+    check_direct_runner_rejection_preserves_state(false).await;
+}
+
+#[tokio::test]
+async fn direct_runner_verify_rejection_preserves_state() {
+    check_direct_runner_rejection_preserves_state(true).await;
 }
 
 #[tokio::test]
@@ -136,9 +280,9 @@ async fn verify_only_rejects_unknown_migrations() {
         .expect("bootstrap apply");
 
     // Insert an "unknown" migration version directly into the tracking table.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}._duroxide_migrations (version, name) VALUES ($1, $2)"
-    ))
+    )))
     .bind(9_999_i64)
     .bind("9999_future.sql")
     .execute(bootstrap.pool())
@@ -175,9 +319,9 @@ async fn apply_all_unknown_migrations_causes_no_mutations() {
         .expect("bootstrap apply");
 
     // Snapshot the applied migrations before the perturbation.
-    let before: Vec<(i64, String)> = sqlx::query_as(&format!(
+    let before: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT version, name FROM {schema}._duroxide_migrations ORDER BY version"
-    ))
+    )))
     .fetch_all(bootstrap.pool())
     .await
     .expect("read migrations");
@@ -186,22 +330,24 @@ async fn apply_all_unknown_migrations_causes_no_mutations() {
     // Create a "pending migration" condition by removing the last real
     // migration record, drop a core table to disable the re-apply-if-missing
     // path, then insert an unknown future migration.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {schema}._duroxide_migrations WHERE version = $1"
-    ))
+    )))
     .bind(last_version)
     .execute(bootstrap.pool())
     .await
     .expect("delete last migration");
 
-    sqlx::query(&format!("DROP TABLE {schema}.instances"))
-        .execute(bootstrap.pool())
-        .await
-        .expect("drop instances table");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE {schema}.instances"
+    )))
+    .execute(bootstrap.pool())
+    .await
+    .expect("drop instances table");
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {schema}._duroxide_migrations (version, name) VALUES ($1, $2)"
-    ))
+    )))
     .bind(9_999_i64)
     .bind("9999_future.sql")
     .execute(bootstrap.pool())
@@ -229,9 +375,9 @@ async fn apply_all_unknown_migrations_causes_no_mutations() {
         .await
         .expect("connect for verification");
 
-    let after_versions: Vec<i64> = sqlx::query_scalar(&format!(
+    let after_versions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT version FROM {schema}._duroxide_migrations"
-    ))
+    )))
     .fetch_all(&pool)
     .await
     .expect("read migrations after rejection");
@@ -316,7 +462,7 @@ async fn verify_only_errors_when_tracking_table_missing() {
         .connect(&database_url)
         .await
         .expect("connect for setup");
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&pool)
         .await
         .expect("create bare schema");
@@ -349,16 +495,16 @@ async fn verify_only_errors_when_migrations_behind() {
         .await
         .expect("bootstrap apply");
 
-    let last_version: i64 = sqlx::query_scalar(&format!(
+    let last_version: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT MAX(version) FROM {schema}._duroxide_migrations"
-    ))
+    )))
     .fetch_one(bootstrap.pool())
     .await
     .expect("read max version");
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {schema}._duroxide_migrations WHERE version = $1"
-    ))
+    )))
     .bind(last_version)
     .execute(bootstrap.pool())
     .await
@@ -394,10 +540,12 @@ async fn verify_only_errors_when_core_tables_are_missing() {
         .await
         .expect("bootstrap apply");
 
-    sqlx::query(&format!("DROP TABLE {schema}.instances"))
-        .execute(bootstrap.pool())
-        .await
-        .expect("drop instances table");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE {schema}.instances"
+    )))
+    .execute(bootstrap.pool())
+    .await
+    .expect("drop instances table");
 
     drop(bootstrap);
 
@@ -427,9 +575,9 @@ async fn apply_all_refuses_to_reapply_when_core_tables_are_missing() {
         .await
         .expect("bootstrap apply");
 
-    let before_versions: Vec<i64> = sqlx::query_scalar(&format!(
+    let before_versions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT version FROM {schema}._duroxide_migrations ORDER BY version"
-    ))
+    )))
     .fetch_all(bootstrap.pool())
     .await
     .expect("read migration ledger before corruption");
@@ -441,10 +589,12 @@ async fn apply_all_refuses_to_reapply_when_core_tables_are_missing() {
             .await
             .expect("read fetch function before corruption");
 
-    sqlx::query(&format!("DROP TABLE {schema}.instances CASCADE"))
-        .execute(bootstrap.pool())
-        .await
-        .expect("drop instances table");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE {schema}.instances CASCADE"
+    )))
+    .execute(bootstrap.pool())
+    .await
+    .expect("drop instances table");
     drop(bootstrap);
 
     let result = PostgresProvider::new_with_schema(&database_url, Some(&schema)).await;
@@ -464,9 +614,9 @@ async fn apply_all_refuses_to_reapply_when_core_tables_are_missing() {
         .connect(&database_url)
         .await
         .expect("connect for post-failure verification");
-    let after_versions: Vec<i64> = sqlx::query_scalar(&format!(
+    let after_versions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT version FROM {schema}._duroxide_migrations ORDER BY version"
-    ))
+    )))
     .fetch_all(&pool)
     .await
     .expect("read migration ledger after rejection");
@@ -498,9 +648,9 @@ async fn apply_all_rejects_a_hole_in_migration_history_before_ddl() {
         .await
         .expect("bootstrap apply");
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {schema}._duroxide_migrations WHERE version = 19"
-    ))
+    )))
     .execute(bootstrap.pool())
     .await
     .expect("remove migration 19 from the ledger");
@@ -527,9 +677,9 @@ async fn apply_all_rejects_a_hole_in_migration_history_before_ddl() {
         .connect(&database_url)
         .await
         .expect("connect for post-failure verification");
-    let version_19_count: i64 = sqlx::query_scalar(&format!(
+    let version_19_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}._duroxide_migrations WHERE version = 19"
-    ))
+    )))
     .fetch_one(&pool)
     .await
     .expect("check migration 19 after rejection");
@@ -549,10 +699,12 @@ async fn apply_all_rejects_missing_tracking_table_without_creating_a_new_ledger(
     let bootstrap = PostgresProvider::new_with_schema(&database_url, Some(&schema))
         .await
         .expect("bootstrap apply");
-    sqlx::query(&format!("DROP TABLE {schema}._duroxide_migrations"))
-        .execute(bootstrap.pool())
-        .await
-        .expect("drop migration tracking table");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE {schema}._duroxide_migrations"
+    )))
+    .execute(bootstrap.pool())
+    .await
+    .expect("drop migration tracking table");
     drop(bootstrap);
 
     let result = PostgresProvider::new_with_schema(&database_url, Some(&schema)).await;
@@ -604,10 +756,12 @@ async fn apply_all_rejects_an_empty_ledger_beside_live_tables() {
             .await
             .expect("read fetch function before corruption");
 
-    sqlx::query(&format!("TRUNCATE TABLE {schema}._duroxide_migrations"))
-        .execute(bootstrap.pool())
-        .await
-        .expect("empty migration ledger");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "TRUNCATE TABLE {schema}._duroxide_migrations"
+    )))
+    .execute(bootstrap.pool())
+    .await
+    .expect("empty migration ledger");
     drop(bootstrap);
 
     let result = PostgresProvider::new_with_schema(&database_url, Some(&schema)).await;
@@ -625,9 +779,9 @@ async fn apply_all_rejects_an_empty_ledger_beside_live_tables() {
         .connect(&database_url)
         .await
         .expect("connect for post-failure verification");
-    let ledger_count: i64 = sqlx::query_scalar(&format!(
+    let ledger_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}._duroxide_migrations"
-    ))
+    )))
     .fetch_one(&pool)
     .await
     .expect("count ledger rows after rejection");
@@ -655,9 +809,9 @@ async fn apply_all_rejects_residual_tables_when_ledger_and_instances_are_missing
     let bootstrap = PostgresProvider::new_with_schema(&database_url, Some(&schema))
         .await
         .expect("bootstrap apply");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP TABLE {schema}._duroxide_migrations, {schema}.instances CASCADE"
-    ))
+    )))
     .execute(bootstrap.pool())
     .await
     .expect("drop ledger and instances while leaving other provider tables");
@@ -713,16 +867,18 @@ async fn apply_all_rejects_each_missing_required_table() {
         let bootstrap = PostgresProvider::new_with_schema(&database_url, Some(&schema))
             .await
             .expect("bootstrap apply");
-        let before_versions: Vec<i64> = sqlx::query_scalar(&format!(
+        let before_versions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT version FROM {schema}._duroxide_migrations ORDER BY version"
-        ))
+        )))
         .fetch_all(bootstrap.pool())
         .await
         .expect("read migration ledger before corruption");
-        sqlx::query(&format!("DROP TABLE {schema}.{table} CASCADE"))
-            .execute(bootstrap.pool())
-            .await
-            .unwrap_or_else(|e| panic!("drop {table}: {e}"));
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {schema}.{table} CASCADE"
+        )))
+        .execute(bootstrap.pool())
+        .await
+        .unwrap_or_else(|e| panic!("drop {table}: {e}"));
         drop(bootstrap);
 
         let result = PostgresProvider::new_with_schema(&database_url, Some(&schema)).await;
@@ -740,9 +896,9 @@ async fn apply_all_rejects_each_missing_required_table() {
             .connect(&database_url)
             .await
             .expect("connect for post-failure verification");
-        let after_versions: Vec<i64> = sqlx::query_scalar(&format!(
+        let after_versions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT version FROM {schema}._duroxide_migrations ORDER BY version"
-        ))
+        )))
         .fetch_all(&pool)
         .await
         .expect("read migration ledger after rejection");
@@ -763,13 +919,13 @@ async fn migration_policies_reject_a_view_substituted_for_a_required_table() {
     let bootstrap = PostgresProvider::new_with_schema(&database_url, Some(&schema))
         .await
         .expect("bootstrap apply");
-    sqlx::query(&format!("DROP TABLE {schema}.history"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {schema}.history")))
         .execute(bootstrap.pool())
         .await
         .expect("drop history table");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE VIEW {schema}.history AS SELECT 1::BIGINT AS event_id"
-    ))
+    )))
     .execute(bootstrap.pool())
     .await
     .expect("substitute history view");
@@ -813,15 +969,17 @@ async fn migration_policies_reject_a_view_substituted_for_the_ledger() {
     let bootstrap = PostgresProvider::new_with_schema(&database_url, Some(&schema))
         .await
         .expect("bootstrap apply");
-    sqlx::query(&format!("DROP TABLE {schema}._duroxide_migrations"))
-        .execute(bootstrap.pool())
-        .await
-        .expect("drop migration ledger");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE {schema}._duroxide_migrations"
+    )))
+    .execute(bootstrap.pool())
+    .await
+    .expect("drop migration ledger");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE VIEW {schema}._duroxide_migrations AS \
          SELECT 1::BIGINT AS version, 'substitute'::TEXT AS name, \
          CURRENT_TIMESTAMP AS applied_at"
-    ))
+    )))
     .execute(bootstrap.pool())
     .await
     .expect("substitute migration ledger view");
@@ -865,15 +1023,15 @@ async fn apply_all_still_applies_a_missing_suffix_migration() {
     let bootstrap = PostgresProvider::new_with_schema(&database_url, Some(&schema))
         .await
         .expect("bootstrap apply");
-    let latest_version: i64 = sqlx::query_scalar(&format!(
+    let latest_version: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT MAX(version) FROM {schema}._duroxide_migrations"
-    ))
+    )))
     .fetch_one(bootstrap.pool())
     .await
     .expect("read latest migration version");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {schema}._duroxide_migrations WHERE version = $1"
-    ))
+    )))
     .bind(latest_version)
     .execute(bootstrap.pool())
     .await
@@ -883,9 +1041,9 @@ async fn apply_all_still_applies_a_missing_suffix_migration() {
     let provider = PostgresProvider::new_with_schema(&database_url, Some(&schema))
         .await
         .expect("ApplyAll should apply a missing suffix migration");
-    let restored_count: i64 = sqlx::query_scalar(&format!(
+    let restored_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}._duroxide_migrations WHERE version = $1"
-    ))
+    )))
     .bind(latest_version)
     .fetch_one(provider.pool())
     .await
@@ -929,9 +1087,9 @@ async fn concurrent_apply_all_is_serialized() {
         .expect("concurrent ApplyAll #2 should succeed under the advisory lock");
 
     // Sanity check: the schema is fully migrated.
-    let row_count: (i64,) = sqlx::query_as(&format!(
+    let row_count: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}._duroxide_migrations"
-    ))
+    )))
     .fetch_one(p1.pool())
     .await
     .expect("count applied migrations");

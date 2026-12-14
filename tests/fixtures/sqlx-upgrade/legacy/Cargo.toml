@@ -1,0 +1,16 @@
+[package]
+name = "postgres-upgrade-legacy"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+duroxide = "=0.2.1"
+duroxide-pg = "=0.2.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio-native-tls", "postgres", "json"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

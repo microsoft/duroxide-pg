@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 async fn snapshot(pool: &PgPool, schema: &str) -> Value {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT jsonb_build_object(
             'ledger', (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM {schema}._duroxide_migrations m),
             'functions', (SELECT jsonb_agg(pg_get_functiondef(p.oid) ORDER BY p.oid)
@@ -20,7 +20,7 @@ async fn snapshot(pool: &PgPool, schema: &str) -> Value {
                          JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1),
             'worker', (SELECT jsonb_agg(to_jsonb(q) ORDER BY id) FROM {schema}.worker_queue q),
             'orchestration', (SELECT jsonb_agg(to_jsonb(q) ORDER BY id) FROM {schema}.orchestrator_queue q))"
-    ))
+    )))
     .bind(schema)
     .fetch_one(pool)
     .await
@@ -32,18 +32,15 @@ async fn notification_upgrade_retries_reverse_order_delete_contention() {
     with_schema(|schema| async move {
         let pool = raw_pool(&database_url()).await;
         migrate_through(&pool, &schema, 29).await;
-        sqlx::Executor::execute(
-            &pool,
-            format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {schema}.instances(instance_id, orchestration_name, created_at, updated_at)
              VALUES ('delete-me', 'Test', now(), now());
              INSERT INTO {schema}.orchestrator_queue(instance_id, work_item, visible_at, created_at)
              VALUES ('delete-me', '{{}}', now(), now());
              INSERT INTO {schema}.worker_queue(instance_id, work_item, visible_at, created_at)
              VALUES ('delete-me', '{{}}', now(), now());"
-        )
-            .as_str(),
-        )
+        )))
+        .execute(&pool)
         .await
         .unwrap();
         let before = snapshot(&pool, &schema).await;
@@ -65,15 +62,12 @@ async fn notification_upgrade_retries_reverse_order_delete_contention() {
             .await
             .unwrap();
         let mut delete = pool.begin().await.unwrap();
-        sqlx::Executor::execute(
-            &mut *delete,
-            format!(
-                "SET LOCAL deadlock_timeout = '10s';
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL deadlock_timeout = '10s';
              SET LOCAL statement_timeout = '5s';
              LOCK TABLE {schema}.orchestrator_queue IN ROW EXCLUSIVE MODE"
-            )
-            .as_str(),
-        )
+        )))
+        .execute(&mut *delete)
         .await
         .unwrap();
         let runner = MigrationRunner::new(Arc::new(migrator.clone()), schema.clone());
@@ -81,9 +75,9 @@ async fn notification_upgrade_retries_reverse_order_delete_contention() {
         wait_for_lock_waiter(&pool, pid).await;
         let deleted: (i64, i64, i64, i64) = timed(
             "reverse-order admin delete",
-            sqlx::query_as(&format!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT * FROM {schema}.delete_instances_atomic(ARRAY['delete-me'], true)"
-            ))
+            )))
             .fetch_one(&mut *delete),
         )
         .await
@@ -112,7 +106,7 @@ async fn notification_migration_retries_only_transient_errors_and_rolls_back() {
         with_schema(move |schema| async move {
             let pool = raw_pool(&database_url()).await;
             migrate_through(&pool, &schema, 29).await;
-            sqlx::Executor::execute(&pool, format!(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "CREATE SEQUENCE {schema}.migration_attempts;
                  CREATE FUNCTION {schema}.reject_first_migration() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN
@@ -125,13 +119,13 @@ async fn notification_migration_retries_only_transient_errors_and_rolls_back() {
                  FOR EACH ROW EXECUTE FUNCTION {schema}.reject_first_migration();
                  INSERT INTO {schema}.worker_queue(work_item, visible_at, created_at)
                  VALUES ('retained work', now(), now());"
-            ).as_str()).await.unwrap();
+            ))).execute(&pool).await.unwrap();
             let before = snapshot(&pool, &schema).await;
             let runner = MigrationRunner::new(Arc::new(pool.clone()), schema.clone());
             let result = runner.migrate().await;
-            let attempts: i64 = sqlx::query_scalar(&format!(
+            let attempts: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT last_value FROM {schema}.migration_attempts"
-            )).fetch_one(&pool).await.unwrap();
+            ))).fetch_one(&pool).await.unwrap();
             let after = snapshot(&pool, &schema).await;
             pool.close().await;
             if code == "42501" {
@@ -165,9 +159,9 @@ async fn notification_activation_retries_sustained_contention_on_either_queue() 
             let pool = raw_pool(&database_url()).await;
             let before = snapshot(&pool, &schema).await;
             let mut blocker = pool.begin().await.unwrap();
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "LOCK TABLE {schema}.{table} IN ROW EXCLUSIVE MODE"
-            ))
+            )))
             .execute(&mut *blocker)
             .await
             .unwrap();
@@ -262,9 +256,9 @@ async fn notification_activation_exhausts_its_budget_without_partial_activation(
         let pool = raw_pool(&database_url()).await;
         let before = snapshot(&pool, &schema).await;
         let mut blocker = pool.begin().await.unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "LOCK TABLE {schema}.worker_queue IN ROW EXCLUSIVE MODE"
-        ))
+        )))
         .execute(&mut *blocker)
         .await
         .unwrap();

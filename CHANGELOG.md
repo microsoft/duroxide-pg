@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes - planned 0.3.0
+
+- **SQLx 0.9 dependency upgrade** - Require Duroxide 0.3.x and SQLx 0.9.1,
+  removing the SQLx 0.8 constraint that prevented consumers from combining
+  this provider with the patched bundled SQLite core. Public `PgPool` values,
+  including pools passed to `MigrationRunner`, must use SQLx 0.9 rather than
+  SQLx 0.8. SQLx requires Rust 1.94 or later; the repository toolchain remains
+  1.97.1. Native TLS and explicit PostgreSQL/JSON support are retained.
+
+  Direct `MigrationRunner::migrate()` and `verify()` calls now reject schema
+  names outside `[A-Za-z_][A-Za-z0-9_]*` before acquiring a connection or
+  issuing SQL. Construction remains infallible. No new SQL migration,
+  stored-data conversion or dual-runtime bridge is introduced.
+
+  The isolated fixture recovers work written by core 0.2.1/provider 0.2.0
+  without rewriting the existing migration ledger or stored functions.
+  Stop and drain all callers and take a consistent backup; neither rolling
+  upgrades nor in-place downgrades are guaranteed. New 0.3-pinned executions
+  cannot be claimed by default 0.2 workers. See the
+  [cutover and rollback guide](migrations/README.md#planned-030-upgrade-unreleased).
+  This entry is unreleased. Provider registry qualification requires separately
+  published core 0.3.0; provider publication and SDK adoption remain later gates.
+
 ## [0.2.0] - 2026-11-20
 
 ### Fixed

@@ -6,6 +6,10 @@ A PostgreSQL-based provider implementation for [Duroxide](https://github.com/mic
 
 > **Note:** See [CHANGELOG.md](CHANGELOG.md) for version history and breaking changes.
 
+> **Unreleased 0.3.0 requires matching core 0.3.x and SQLx 0.9 types.**
+> This is a breaking Rust dependency upgrade, not a rolling-upgrade guarantee.
+> Read the [upgrade guidance](#planned-030-upgrade-unreleased) before deploying it.
+
 ## Installation
 
 Add to your `Cargo.toml`:
@@ -367,6 +371,36 @@ service's replication topology.
 - KV store — durable per-instance key-value state for orchestration coordination
 - Orchestration stats introspection via `Client::get_orchestration_stats()`
 - Microsoft Entra ID authentication for Azure Database for PostgreSQL (managed identity, Workload Identity, az CLI)
+
+## Planned 0.3.0 upgrade (unreleased)
+
+Upgrade core and provider together to 0.3.x. Public `PgPool` values and pools
+passed to `MigrationRunner::new` use SQLx 0.9; SQLx 0.8 pools are not
+interchangeable. SQLx 0.9.1 requires Rust 1.94 or later. The repository remains
+on Rust 1.97.1; this is not a minimum-toolchain certification for the entire
+dependency graph. Native TLS and PostgreSQL/JSON support are retained.
+The installation and latest-release sections still describe published 0.2.x.
+
+Direct `MigrationRunner::migrate()` and `verify()` calls now enforce the
+provider's schema-name allowlist, `[A-Za-z_][A-Za-z0-9_]*`, before database
+access. `MigrationRunner::new` remains infallible.
+
+There is no new SQL migration or stored-data conversion for this dependency
+upgrade. The [isolated fixture](tests/fixtures/sqlx-upgrade/README.md) recovers
+completed and pending work from core 0.2.1/provider 0.2.0 while preserving the
+migration ledger, stored functions, queued events, custom status and prior KV
+metadata. This does not establish exactly-once external effects or
+mixed-version/downgrade compatibility.
+
+**Use a stopped, drained cutover with a consistent backup.** Pending durable
+orchestrations need not finish before shutdown. Follow the
+[cutover and rollback guide](migrations/README.md#planned-030-upgrade-unreleased),
+including replay-range checks and maintenance resumption. Earlier 0.1-to-0.2
+migration requirements still apply.
+
+Core 0.3.0 must be separately published before provider registry-only
+qualification. Provider publication and final SDK registry adoption follow
+separately; local candidate builds do not close those gates.
 
 ## Latest Release (0.2.0)
 

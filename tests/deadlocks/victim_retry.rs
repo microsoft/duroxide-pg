@@ -25,11 +25,13 @@ async fn renewal_retries_when_aborted_as_deadlock_victim() {
         // Abort the first renewal attempt as a deadlock victim. The sequence
         // is not rolled back with the aborted transaction, so the next
         // attempt passes.
-        sqlx::query(&format!("CREATE SEQUENCE {schema}.renewal_attempts"))
-            .execute(&pool)
-            .await
-            .expect("failed to create attempt counter");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE SEQUENCE {schema}.renewal_attempts"
+        )))
+        .execute(&pool)
+        .await
+        .expect("failed to create attempt counter");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION {schema}.fail_first_renewal()
              RETURNS trigger
              LANGUAGE plpgsql
@@ -43,15 +45,15 @@ async fn renewal_retries_when_aborted_as_deadlock_victim() {
              END;
              $function$",
             token_sql = token_literal(&token),
-        ))
+        )))
         .execute(&pool)
         .await
         .expect("failed to create failure function");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER fail_first_renewal
              BEFORE UPDATE OF locked_until ON {schema}.orchestrator_queue
              FOR EACH ROW EXECUTE FUNCTION {schema}.fail_first_renewal()"
-        ))
+        )))
         .execute(&pool)
         .await
         .expect("failed to create failure trigger");
@@ -63,11 +65,12 @@ async fn renewal_retries_when_aborted_as_deadlock_victim() {
         .await
         .expect("renewal must be retried after it was aborted as a deadlock victim");
 
-        let attempts: i64 =
-            sqlx::query_scalar(&format!("SELECT last_value FROM {schema}.renewal_attempts"))
-                .fetch_one(&pool)
-                .await
-                .expect("failed to read attempt counter");
+        let attempts: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT last_value FROM {schema}.renewal_attempts"
+        )))
+        .fetch_one(&pool)
+        .await
+        .expect("failed to read attempt counter");
         assert!(
             attempts >= 2,
             "renewal was not retried: {attempts} attempt(s)"

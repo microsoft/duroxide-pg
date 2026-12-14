@@ -78,9 +78,9 @@ impl Release {
                 Release::Acknowledge => {
                     sql_ack(&mut connection, &schema, &token, serde_json::json!([])).await
                 }
-                Release::Abandon => sqlx::query(&format!(
+                Release::Abandon => sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {schema}.abandon_orchestration_item($1, $2, NULL, false)"
-                ))
+                )))
                 .bind(&token)
                 .bind(now_ms())
                 .execute(&mut connection)
