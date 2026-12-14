@@ -80,3 +80,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 [dev-dependencies]
 duroxide-pg-stress = { path = "pg-stress" }
 url = "2"
+
+[build-dependencies]
+# azure_core_macros 0.8 needs Debug on syn 2 expressions but only requests
+# `full`. Enable `extra-traits` on the host for that proc macro; since 0.1.32,
+# tracing-attributes enables it for syn 3 instead.
+syn = { version = "2", default-features = false, features = ["extra-traits"] }
