@@ -322,6 +322,13 @@ the instance and exactly those messages. On a notification-enabled schema
 only the final deadline generates a wakeup. Messages that arrive while the
 payload is loading remain available for a later turn.
 
+After the final write, fetch checks the deadline again against the same
+caller-adjusted clock. If the lease has expired, SQLSTATE `DX001` aborts the
+claim, including the attempt increment and any pending notifications. The
+provider uses its existing fetch retry budget (at most three retries), then
+returns a retryable error. The check cannot cover subsequent commit or
+network delays.
+
 Renewal must not revive an expired lease. It locks the queue rows before the
 instance row, checks ownership and expiry after the waits, and rolls back
 both writes if the original lease expired during an update. The extension

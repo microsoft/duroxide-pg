@@ -32,6 +32,7 @@ BEGIN
             v_lock_token TEXT;
             v_locked_until BIGINT;
             v_statement_ms BIGINT := (EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::BIGINT;
+            v_lease_base_ms BIGINT := GREATEST(p_now_ms, v_statement_ms);
             v_elapsed_ms BIGINT;
             v_message_ids BIGINT[];
             v_published BIGINT;
@@ -125,7 +126,7 @@ BEGIN
                 -- Only the instance row gets a provisional deadline. Its
                 -- upsert can wait and does not fire a notification trigger.
                 v_lock_token := 'lock_' || gen_random_uuid()::TEXT;
-                v_locked_until := GREATEST(p_now_ms, v_statement_ms) + p_lock_timeout_ms;
+                v_locked_until := v_lease_base_ms + p_lock_timeout_ms;
 
                 INSERT INTO %1$I.instance_locks (instance_id, lock_token, locked_until, locked_at)
                 VALUES (v_instance_id, v_lock_token, v_locked_until, p_now_ms)
@@ -236,6 +237,14 @@ BEGIN
                 GET DIAGNOSTICS v_published = ROW_COUNT;
                 IF v_published IS DISTINCT FROM cardinality(v_message_ids) THEN
                     RAISE EXCEPTION 'Could not publish the claimed orchestration messages';
+                END IF;
+
+                -- Publication includes the per-row notification triggers.
+                -- Abort the entire claim, including the hints, if it ran late.
+                v_elapsed_ms := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT - v_statement_ms;
+                IF v_locked_until <= v_lease_base_ms + GREATEST(0, v_elapsed_ms) THEN
+                    RAISE EXCEPTION 'Orchestration lease expired during claim publication'
+                        USING ERRCODE = 'DX001';
                 END IF;
                 RETURN;
             END LOOP;

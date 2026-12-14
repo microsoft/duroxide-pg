@@ -872,6 +872,105 @@ async fn late_orchestration_claim_publishes_only_the_final_deadline() -> anyhow:
     Ok(())
 }
 
+// Delay only the final publication, not the earlier attempt_count update.
+// The sequence counts writes even when their transactions roll back.
+async fn delay_final_publication(fixture: &Fixture, suppressed: bool) -> anyhow::Result<()> {
+    let schema = &fixture.schema;
+    sqlx::raw_sql(&format!(
+        "CREATE SEQUENCE {schema}.publications;
+         CREATE FUNCTION {schema}.delay_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_sleep(CASE WHEN nextval('{schema}.publications') = 1 THEN 2.25 ELSE 0.2 END);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER zz_delay_publication AFTER UPDATE OF locked_until ON {schema}.orchestrator_queue
+         FOR EACH ROW WHEN (NEW.lock_token IS NOT NULL AND OLD.lock_token IS DISTINCT FROM NEW.lock_token
+             AND (current_setting('duroxide_pg.suppress_notifications', true) IS NOT DISTINCT FROM 'on') = {suppressed})
+         EXECUTE FUNCTION {schema}.delay_publication();"
+    ))
+    .execute(&fixture.control)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_publication_rolls_back_the_attempt_and_notification() -> anyhow::Result<()> {
+    let fixture = Fixture::enabled().await;
+    let schema = &fixture.schema;
+    let queue = Queue::Orchestration;
+    queue.enqueue(&fixture, "final-write", None).await;
+    delay_final_publication(&fixture, false).await?;
+    let mut listener = sqlx::postgres::PgListener::connect(&database_url()).await?;
+    listener.listen(&fixture.channel(queue).await).await?;
+    let claim = queue
+        .fetch_with_lock(&fixture.provider, Duration::from_secs(2), Duration::ZERO)
+        .await
+        .expect("retry after the first publication expired");
+    assert_eq!(claim.attempt, 1);
+    let lease = harness::read_lease(&fixture.control, schema, "final-write")
+        .await
+        .unwrap();
+    lease.assert_queue_matches();
+    assert_eq!(claim.token, lease.token);
+    queue.ack(&fixture.provider, &claim.token).await;
+    let publications = format!("SELECT last_value FROM {schema}.publications");
+    let count: i64 = sqlx::query_scalar(&publications)
+        .fetch_one(&fixture.control)
+        .await?;
+    assert_eq!(count, 2);
+    let hint = tokio::time::timeout(POLL, listener.recv()).await??;
+    assert_eq!(
+        hint.payload(),
+        lease.locked_until.to_string(),
+        "aborted expiry leaked"
+    );
+    let ack = tokio::time::timeout(POLL, listener.recv()).await??;
+    assert_eq!(ack.payload(), "0");
+    drop(listener);
+
+    queue.enqueue(&fixture, "persistent-delay", None).await;
+    let result = harness::timed(
+        "exhaust the fetch retry budget",
+        fixture
+            .provider
+            .fetch_orchestration_item(Duration::from_millis(50), Duration::ZERO, None),
+    )
+    .await;
+    assert!(result
+        .expect_err("every publication expired")
+        .is_retryable());
+    let total: i64 = sqlx::query_scalar(&publications)
+        .fetch_one(&fixture.control)
+        .await?;
+    assert_eq!(
+        total - count,
+        4,
+        "one initial call and at most three retries"
+    );
+
+    let error = sqlx::query(&format!(
+        "SELECT * FROM {schema}.fetch_orchestration_item(
+            (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + 60000, 50)"
+    ))
+    .execute(&fixture.control)
+    .await
+    .expect_err("the expiry check must account for caller skew");
+    assert_eq!(harness::sqlstate(&error).as_deref(), Some("DX001"));
+    let untouched: bool = sqlx::query_scalar(&format!(
+        "SELECT attempt_count = 0 AND lock_token IS NULL AND locked_until IS NULL
+                AND NOT EXISTS (SELECT FROM {schema}.instance_locks)
+         FROM {schema}.orchestrator_queue WHERE instance_id = 'persistent-delay'"
+    ))
+    .fetch_one(&fixture.control)
+    .await?;
+    assert!(
+        untouched,
+        "an aborted fetch left a token or charged an attempt"
+    );
+    fixture.cleanup().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn renewed_claims_are_not_recovered_at_the_original_expiry() {
     for queue in [Queue::Orchestration, Queue::Worker] {
@@ -1343,6 +1442,7 @@ async fn full_notification_queue_does_not_stop_queue_operations() -> anyhow::Res
         key,
     )
     .await;
+    delay_final_publication(&fixture, true).await?;
     let queue = Queue::Orchestration;
     queue.enqueue(&fixture, "fallback-wait", None).await;
     let mut gate = writer.begin().await?;
@@ -1368,6 +1468,16 @@ async fn full_notification_queue_does_not_stop_queue_operations() -> anyhow::Res
     lease.assert_queue_matches();
     assert!(lease.locked_until > harness::database_now_ms(&fixture.control).await);
     queue.ack(&worker, &claim.token).await;
+    let publications: i64 = sqlx::query_scalar(&format!(
+        "SELECT last_value FROM {}.publications",
+        fixture.schema
+    ))
+    .fetch_one(&fixture.control)
+    .await?;
+    assert_eq!(
+        publications, 2,
+        "only the second suppressed claim can commit"
+    );
 
     let session = SessionFetchConfig {
         owner_id: "owner".into(),

@@ -1155,7 +1155,13 @@ impl PostgresProvider {
             let row = match result {
                 Ok(r) => r,
                 Err(e) => {
-                    let provider_err = self.sqlx_to_provider_error("fetch_orchestration_item", e);
+                    let provider_err = match e {
+                        // Only fetch raises DX001 for a rolled-back lease publication.
+                        SqlxError::Database(db) if db.code().as_deref() == Some("DX001") => {
+                            ProviderError::retryable("fetch_orchestration_item", db.message())
+                        }
+                        e => self.sqlx_to_provider_error("fetch_orchestration_item", e),
+                    };
                     if provider_err.is_retryable() && attempt < MAX_RETRIES {
                         warn!(
                             target = "duroxide::providers::postgres",
