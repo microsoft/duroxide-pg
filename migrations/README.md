@@ -313,6 +313,25 @@ the server logs for a listener holding up cleanup. Once it catches up or
 disconnects, `SELECT pg_catalog.pg_notification_queue_usage();` can clear a
 stale tail. The returned fraction is the usage *after* cleanup.
 
+## Orchestration lease timing (migration 0032)
+
+Waiting for an instance row, another queued message or a history read could
+consume a new lease before the dispatcher received it. Fetch now locks and
+counts the messages, buffers the payload, then assigns the same deadline to
+the instance and exactly those messages. On a notification-enabled schema
+only the final deadline generates a wakeup. Messages that arrive while the
+payload is loading remain available for a later turn.
+
+Renewal must not revive an expired lease. It locks the queue rows before the
+instance row, checks ownership and expiry after the waits, and rolls back
+both writes if the original lease expired during an update. The extension
+is still in seconds and cannot shorten the lease.
+
+`0032` replaces both procedures in place without changing their signatures
+or enabling notifications. The timing fixes apply to short and long polling.
+Run `ApplyAll` through `0032` before starting upgraded `VerifyOnly` clients.
+Older binaries reject the new ledger entry on restart.
+
 ## Testing long polling
 
 The provider validation harness can exercise either mode:

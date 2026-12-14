@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects a commit because the `NOTIFY` queue is full. Migration `0031` allows
   a retry without wakeups for that transaction only. Waiting dispatchers can
   discover the work on their next poll.
+- Orchestration fetches now start the lease after claim waits and payload
+  loading. A renewal that waits past the original expiry fails without
+  changing either deadline. Migration `0032` applies these fixes whether
+  notifications are enabled or disabled.
 
 ## [0.2.0] - 2026-11-20
 

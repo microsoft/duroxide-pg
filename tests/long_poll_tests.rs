@@ -752,6 +752,127 @@ async fn orchestration_claims_announce_only_expiry_but_acknowledgments_notify() 
 }
 
 #[tokio::test]
+async fn late_orchestration_claim_publishes_only_the_final_deadline() -> anyhow::Result<()> {
+    let queue = Queue::Orchestration;
+    let lease = Duration::from_secs(2);
+    for enabled in [false, true] {
+        let fixture = Fixture::new(polling_config(enabled)).await;
+        let schema = &fixture.schema;
+        let channel = fixture.channel(queue).await;
+        for (blocker, loading_history) in [
+            (
+                format!("SELECT 1 FROM {schema}.instance_locks FOR UPDATE"),
+                false,
+            ),
+            // The other message passes SKIP LOCKED, but the claim needs both.
+            (
+                format!("SELECT 1 FROM {schema}.orchestrator_queue ORDER BY id LIMIT 1 FOR UPDATE"),
+                false,
+            ),
+            (
+                format!("LOCK TABLE {schema}.history IN ACCESS EXCLUSIVE MODE"),
+                true,
+            ),
+        ] {
+            let instance = uuid::Uuid::new_v4().to_string();
+            queue.enqueue(&fixture, &instance, None).await;
+            queue.enqueue(&fixture, &instance, None).await;
+            let first = queue
+                .fetch_with_lock(&fixture.provider, Duration::from_millis(20), Duration::ZERO)
+                .await
+                .unwrap();
+            let old = harness::read_lease(&fixture.control, schema, &instance)
+                .await
+                .unwrap();
+            assert_eq!(first.attempt, 1);
+            harness::timed(
+                "initial expiry",
+                harness::sleep_until_database_time(&fixture.control, old.locked_until),
+            )
+            .await;
+
+            let mut listener = sqlx::postgres::PgListener::connect(&database_url()).await?;
+            let mut gate = fixture.control.begin().await?;
+            sqlx::query(&blocker).execute(&mut *gate).await?;
+            let release = async {
+                harness::wait_for_call_to_wait(&fixture.control, schema, queue.fetch_name(), false)
+                    .await;
+                if loading_history {
+                    // Already visible by the caller's clock, but not in the
+                    // batch it read. The final update must not claim it.
+                    sqlx::query(&format!(
+                        "INSERT INTO {schema}.orchestrator_queue (instance_id, work_item, visible_at, created_at)
+                         SELECT instance_id, work_item, visible_at, created_at FROM {schema}.orchestrator_queue
+                         WHERE instance_id = $1 LIMIT 1"
+                    ))
+                    .bind(&instance)
+                    .execute(&fixture.control)
+                    .await?;
+                }
+                listener.listen(&channel).await?;
+                tokio::time::sleep(lease + Duration::from_millis(250)).await;
+                gate.rollback().await
+            };
+            let fetch = queue.fetch_with_lock(&fixture.provider, lease, Duration::ZERO);
+            let (claim, released) =
+                harness::timed(&blocker, async { tokio::join!(fetch, release) }).await;
+            released?;
+            let claim = claim.expect("reclaim the expired messages");
+            assert_ne!(claim.token, first.token);
+            assert_eq!(claim.attempt, 2);
+            let mut current = harness::read_lease(&fixture.control, schema, &instance)
+                .await
+                .unwrap();
+            assert_eq!(current.token, claim.token);
+            if loading_history {
+                assert_eq!(current.queue.pop(), Some((None, None)));
+            }
+            current.assert_queue_matches();
+            let attempts: Vec<i32> = sqlx::query_scalar(&format!(
+                "SELECT attempt_count FROM {schema}.orchestrator_queue WHERE lock_token = $1"
+            ))
+            .bind(&claim.token)
+            .fetch_all(&fixture.control)
+            .await?;
+            assert_eq!(attempts, [2, 2]);
+            assert!(
+                current.locked_until > harness::database_now_ms(&fixture.control).await,
+                "{blocker}"
+            );
+            queue.ack(&fixture.provider, &claim.token).await;
+            let pending = harness::read_queue(&fixture.control, schema, &instance).await;
+            assert_eq!(pending.len(), usize::from(loading_history));
+            if enabled {
+                let hint = tokio::time::timeout(POLL, listener.recv()).await??;
+                assert_eq!(
+                    hint.payload(),
+                    current.locked_until.to_string(),
+                    "{blocker}"
+                );
+                let ack = tokio::time::timeout(POLL, listener.recv()).await??;
+                assert_eq!(ack.payload(), "0", "unexpected second claim hint");
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.recv())
+                        .await
+                        .is_err()
+                );
+            }
+            if loading_history {
+                let next = queue
+                    .fetch(&fixture.provider, Duration::ZERO)
+                    .await
+                    .unwrap();
+                assert_eq!(next.attempt, 1);
+                queue.ack(&fixture.provider, &next.token).await;
+            }
+        }
+        fixture.cleanup().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn renewed_claims_are_not_recovered_at_the_original_expiry() {
     for queue in [Queue::Orchestration, Queue::Worker] {
         let fixture = Fixture::enabled().await;
@@ -1185,7 +1306,18 @@ async fn full_notification_queue_does_not_stop_queue_operations() -> anyhow::Res
             Queue::Orchestration => {
                 worker
                     .renew_orchestration_item_lock(&claim.token, LOCK * 2)
-                    .await?
+                    .await?;
+                let renewed = harness::read_lease(&fixture.control, &fixture.schema, "pinned")
+                    .await
+                    .unwrap();
+                assert_eq!(renewed.token, claim.token);
+                renewed.assert_queue_matches();
+                let remaining =
+                    renewed.locked_until - harness::database_now_ms(&fixture.control).await;
+                assert!(
+                    (55_000..=61_000).contains(&remaining),
+                    "renewal takes seconds: {remaining}ms left"
+                );
             }
             Queue::Worker => worker.renew_work_item_lock(&claim.token, LOCK * 2).await?,
         }
@@ -1195,6 +1327,47 @@ async fn full_notification_queue_does_not_stop_queue_operations() -> anyhow::Res
         queue.ack(&worker, &next.token).await;
         assert!(queue.fetch(&worker, Duration::ZERO).await.is_none());
     }
+
+    // Stall the suppressed attempt, not the one that aborts at commit.
+    // Rebinding the caller clock between attempts is not enough in this case.
+    let ready = harness::advisory_key();
+    let key = harness::advisory_key();
+    harness::install_pause_trigger_when(
+        &fixture.control,
+        &fixture.schema,
+        "orchestrator_queue",
+        "UPDATE OF attempt_count",
+        "NEW.instance_id = 'fallback-wait' AND \
+         current_setting('duroxide_pg.suppress_notifications', true) = 'on'",
+        ready,
+        key,
+    )
+    .await;
+    let queue = Queue::Orchestration;
+    queue.enqueue(&fixture, "fallback-wait", None).await;
+    let mut gate = writer.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&mut *gate)
+        .await?;
+    let release = async {
+        harness::wait_for_advisory_holder(&fixture.control, ready).await;
+        tokio::time::sleep(Duration::from_millis(2250)).await;
+        gate.rollback().await
+    };
+    let fetch = queue.fetch_with_lock(&worker, Duration::from_secs(2), Duration::ZERO);
+    let (claim, released) =
+        harness::timed("fallback claim", async { tokio::join!(fetch, release) }).await;
+    released?;
+    let claim = claim.unwrap();
+    assert_eq!(claim.attempt, 1);
+    let lease = harness::read_lease(&fixture.control, &fixture.schema, "fallback-wait")
+        .await
+        .unwrap();
+    assert_eq!(lease.token, claim.token);
+    lease.assert_queue_matches();
+    assert!(lease.locked_until > harness::database_now_ms(&fixture.control).await);
+    queue.ack(&worker, &claim.token).await;
 
     let session = SessionFetchConfig {
         owner_id: "owner".into(),

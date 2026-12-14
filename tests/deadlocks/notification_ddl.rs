@@ -27,6 +27,17 @@ async fn snapshot(pool: &PgPool, schema: &str) -> Value {
     .unwrap()
 }
 
+fn assert_upgrade_from_0029(before: &Value, after: &Value) {
+    let original = before["ledger"].as_array().unwrap();
+    let (preserved, added) = after["ledger"].as_array().unwrap().split_at(original.len());
+    assert_eq!(preserved, original);
+    let versions: Vec<_> = added
+        .iter()
+        .map(|row| row["version"].as_i64().unwrap())
+        .collect();
+    assert_eq!(versions, [30, 31, 32]);
+}
+
 #[tokio::test]
 async fn notification_upgrade_retries_reverse_order_delete_contention() {
     with_schema(|schema| async move {
@@ -95,12 +106,7 @@ async fn notification_upgrade_retries_reverse_order_delete_contention() {
         migrator.close().await;
         pool.close().await;
         result.expect("notification upgrade must retry its aborted transaction");
-        let before_ledger = before["ledger"].as_array().unwrap();
-        let after_ledger = after["ledger"].as_array().unwrap();
-        assert_eq!(&after_ledger[..before_ledger.len()], before_ledger);
-        assert_eq!(after_ledger.len(), before_ledger.len() + 2);
-        assert_eq!(after_ledger[before_ledger.len()]["version"], 30);
-        assert_eq!(after_ledger.last().unwrap()["version"], 31);
+        assert_upgrade_from_0029(&before, &after);
         assert!(after["worker"].is_null());
         assert!(after["orchestration"].is_null());
     })
@@ -146,12 +152,7 @@ async fn notification_migration_retries_only_transient_errors_and_rolls_back() {
                 assert_eq!(attempts, 2, "the failed transaction must have been retried once");
                 assert_eq!(after["worker"], before["worker"]);
                 assert_eq!(after["orchestration"], before["orchestration"]);
-                let before_ledger = before["ledger"].as_array().unwrap();
-                let after_ledger = after["ledger"].as_array().unwrap();
-                assert_eq!(&after_ledger[..before_ledger.len()], before_ledger);
-                assert_eq!(after_ledger.len(), before_ledger.len() + 2);
-                assert_eq!(after_ledger[before_ledger.len()]["version"], 30);
-                assert_eq!(after_ledger.last().unwrap()["version"], 31);
+                assert_upgrade_from_0029(&before, &after);
             }
         }).await;
     }

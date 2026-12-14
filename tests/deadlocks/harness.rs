@@ -619,13 +619,12 @@ pub fn assert_not_deadlock_victim<T>(who: &str, result: &Result<T, sqlx::Error>)
     }
 }
 
-/// Fails the test unless `result` is the error renewal raises when its lease
-/// is gone.
+/// Renewal must reject a released or expired lease.
 pub fn assert_lease_gone(result: Result<(), sqlx::Error>) {
-    let error = result.expect_err("renewal must fail after its lease was released");
+    let error = result.expect_err("renewal must fail after release or expiry");
     assert!(
         error.to_string().contains(LEASE_GONE),
-        "renewal must fail as released: {error}"
+        "renewal must report lease loss: {error}"
     );
 }
 
