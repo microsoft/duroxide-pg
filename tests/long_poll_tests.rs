@@ -8,6 +8,7 @@ use duroxide::providers::{
     WorkItem,
 };
 use duroxide_pg::{LongPollConfig, MigrationPolicy, PostgresProvider, ProviderConfig};
+use futures_util::FutureExt;
 use sqlx::postgres::{types::Oid, PgPoolOptions};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -367,6 +368,35 @@ async fn default_and_zero_timeout_preserve_short_polling() {
         }
         fixture.cleanup().await;
     }
+}
+
+#[tokio::test]
+async fn orchestration_fetch_rejects_leases_shorter_than_one_millisecond() {
+    let fixture = Fixture::enabled().await;
+    assert!(fixture
+        .provider
+        .fetch_orchestration_item(Duration::from_millis(1), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .is_none());
+
+    Queue::Orchestration
+        .enqueue(&fixture, "short-lease", None)
+        .await;
+    for (lease, poll) in [
+        (Duration::ZERO, Duration::ZERO),
+        (Duration::from_nanos(999_999), POLL),
+    ] {
+        let error = fixture
+            .provider
+            .fetch_orchestration_item(lease, poll, None)
+            .now_or_never()
+            .expect("invalid lease must fail before database I/O or polling")
+            .unwrap_err();
+        assert!(!error.is_retryable(), "{error}");
+        assert!(error.message.contains("lock_timeout"), "{error}");
+    }
+    fixture.cleanup().await;
 }
 
 #[tokio::test]
@@ -752,6 +782,226 @@ async fn orchestration_claims_announce_only_expiry_but_acknowledgments_notify() 
 }
 
 #[tokio::test]
+async fn late_orchestration_claim_publishes_only_the_final_deadline() -> anyhow::Result<()> {
+    let queue = Queue::Orchestration;
+    let lease = Duration::from_secs(2);
+    for enabled in [false, true] {
+        let fixture = Fixture::new(polling_config(enabled)).await;
+        let schema = &fixture.schema;
+        let channel = fixture.channel(queue).await;
+        for (blocker, loading_history) in [
+            (
+                format!("SELECT 1 FROM {schema}.instance_locks FOR UPDATE"),
+                false,
+            ),
+            // The other message passes SKIP LOCKED, but the claim needs both.
+            (
+                format!("SELECT 1 FROM {schema}.orchestrator_queue ORDER BY id LIMIT 1 FOR UPDATE"),
+                false,
+            ),
+            (
+                format!("LOCK TABLE {schema}.history IN ACCESS EXCLUSIVE MODE"),
+                true,
+            ),
+        ] {
+            let instance = uuid::Uuid::new_v4().to_string();
+            queue.enqueue(&fixture, &instance, None).await;
+            queue.enqueue(&fixture, &instance, None).await;
+            let first = queue
+                .fetch_with_lock(&fixture.provider, Duration::from_millis(20), Duration::ZERO)
+                .await
+                .unwrap();
+            let old = harness::read_lease(&fixture.control, schema, &instance)
+                .await
+                .unwrap();
+            assert_eq!(first.attempt, 1);
+            harness::timed(
+                "initial expiry",
+                harness::sleep_until_database_time(&fixture.control, old.locked_until),
+            )
+            .await;
+
+            let mut listener = sqlx::postgres::PgListener::connect(&database_url()).await?;
+            let mut gate = fixture.control.begin().await?;
+            sqlx::query(&blocker).execute(&mut *gate).await?;
+            let release = async {
+                harness::wait_for_call_to_wait(&fixture.control, schema, queue.fetch_name(), false)
+                    .await;
+                if loading_history {
+                    // Already visible by the caller's clock, but not in the
+                    // batch it read. The final update must not claim it.
+                    sqlx::query(&format!(
+                        "INSERT INTO {schema}.orchestrator_queue (instance_id, work_item, visible_at, created_at)
+                         SELECT instance_id, work_item, visible_at, created_at FROM {schema}.orchestrator_queue
+                         WHERE instance_id = $1 LIMIT 1"
+                    ))
+                    .bind(&instance)
+                    .execute(&fixture.control)
+                    .await?;
+                }
+                listener.listen(&channel).await?;
+                tokio::time::sleep(lease + Duration::from_millis(250)).await;
+                gate.rollback().await
+            };
+            let fetch = queue.fetch_with_lock(&fixture.provider, lease, Duration::ZERO);
+            let (claim, released) =
+                harness::timed(&blocker, async { tokio::join!(fetch, release) }).await;
+            released?;
+            let claim = claim.expect("reclaim the expired messages");
+            assert_ne!(claim.token, first.token);
+            assert_eq!(claim.attempt, 2);
+            let mut current = harness::read_lease(&fixture.control, schema, &instance)
+                .await
+                .unwrap();
+            assert_eq!(current.token, claim.token);
+            if loading_history {
+                assert_eq!(current.queue.pop(), Some((None, None)));
+            }
+            current.assert_queue_matches();
+            let attempts: Vec<i32> = sqlx::query_scalar(&format!(
+                "SELECT attempt_count FROM {schema}.orchestrator_queue WHERE lock_token = $1"
+            ))
+            .bind(&claim.token)
+            .fetch_all(&fixture.control)
+            .await?;
+            assert_eq!(attempts, [2, 2]);
+            assert!(
+                current.locked_until > harness::database_now_ms(&fixture.control).await,
+                "{blocker}"
+            );
+            queue.ack(&fixture.provider, &claim.token).await;
+            let pending = harness::read_queue(&fixture.control, schema, &instance).await;
+            assert_eq!(pending.len(), usize::from(loading_history));
+            if enabled {
+                let hint = tokio::time::timeout(POLL, listener.recv()).await??;
+                assert_eq!(
+                    hint.payload(),
+                    current.locked_until.to_string(),
+                    "{blocker}"
+                );
+                let ack = tokio::time::timeout(POLL, listener.recv()).await??;
+                assert_eq!(ack.payload(), "0", "unexpected second claim hint");
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.recv())
+                        .await
+                        .is_err()
+                );
+            }
+            if loading_history {
+                let next = queue
+                    .fetch(&fixture.provider, Duration::ZERO)
+                    .await
+                    .unwrap();
+                assert_eq!(next.attempt, 1);
+                queue.ack(&fixture.provider, &next.token).await;
+            }
+        }
+        fixture.cleanup().await;
+    }
+    Ok(())
+}
+
+// Delay only the final publication, not the earlier attempt_count update.
+// The sequence counts writes even when their transactions roll back.
+async fn delay_final_publication(fixture: &Fixture, suppressed: bool) -> anyhow::Result<()> {
+    let schema = &fixture.schema;
+    sqlx::raw_sql(&format!(
+        "CREATE SEQUENCE {schema}.publications;
+         CREATE FUNCTION {schema}.delay_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_sleep(CASE WHEN nextval('{schema}.publications') = 1 THEN 2.25 ELSE 0.2 END);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER zz_delay_publication AFTER UPDATE OF locked_until ON {schema}.orchestrator_queue
+         FOR EACH ROW WHEN (NEW.lock_token IS NOT NULL AND OLD.lock_token IS DISTINCT FROM NEW.lock_token
+             AND (current_setting('duroxide_pg.suppress_notifications', true) IS NOT DISTINCT FROM 'on') = {suppressed})
+         EXECUTE FUNCTION {schema}.delay_publication();"
+    ))
+    .execute(&fixture.control)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_publication_rolls_back_the_attempt_and_notification() -> anyhow::Result<()> {
+    let fixture = Fixture::enabled().await;
+    let schema = &fixture.schema;
+    let queue = Queue::Orchestration;
+    queue.enqueue(&fixture, "final-write", None).await;
+    delay_final_publication(&fixture, false).await?;
+    let mut listener = sqlx::postgres::PgListener::connect(&database_url()).await?;
+    listener.listen(&fixture.channel(queue).await).await?;
+    let claim = queue
+        .fetch_with_lock(&fixture.provider, Duration::from_secs(2), Duration::ZERO)
+        .await
+        .expect("retry after the first publication expired");
+    assert_eq!(claim.attempt, 1);
+    let lease = harness::read_lease(&fixture.control, schema, "final-write")
+        .await
+        .unwrap();
+    lease.assert_queue_matches();
+    assert_eq!(claim.token, lease.token);
+    queue.ack(&fixture.provider, &claim.token).await;
+    let publications = format!("SELECT last_value FROM {schema}.publications");
+    let count: i64 = sqlx::query_scalar(&publications)
+        .fetch_one(&fixture.control)
+        .await?;
+    assert_eq!(count, 2);
+    let hint = tokio::time::timeout(POLL, listener.recv()).await??;
+    assert_eq!(
+        hint.payload(),
+        lease.locked_until.to_string(),
+        "aborted expiry leaked"
+    );
+    let ack = tokio::time::timeout(POLL, listener.recv()).await??;
+    assert_eq!(ack.payload(), "0");
+    drop(listener);
+
+    queue.enqueue(&fixture, "persistent-delay", None).await;
+    let result = harness::timed(
+        "exhaust the fetch retry budget",
+        fixture
+            .provider
+            .fetch_orchestration_item(Duration::from_millis(50), Duration::ZERO, None),
+    )
+    .await;
+    assert!(result
+        .expect_err("every publication expired")
+        .is_retryable());
+    let total: i64 = sqlx::query_scalar(&publications)
+        .fetch_one(&fixture.control)
+        .await?;
+    assert_eq!(
+        total - count,
+        4,
+        "one initial call and at most three retries"
+    );
+
+    let error = sqlx::query(&format!(
+        "SELECT * FROM {schema}.fetch_orchestration_item(
+            (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + 60000, 50)"
+    ))
+    .execute(&fixture.control)
+    .await
+    .expect_err("the expiry check must account for caller skew");
+    assert_eq!(harness::sqlstate(&error).as_deref(), Some("DX001"));
+    let untouched: bool = sqlx::query_scalar(&format!(
+        "SELECT attempt_count = 0 AND lock_token IS NULL AND locked_until IS NULL
+                AND NOT EXISTS (SELECT FROM {schema}.instance_locks)
+         FROM {schema}.orchestrator_queue WHERE instance_id = 'persistent-delay'"
+    ))
+    .fetch_one(&fixture.control)
+    .await?;
+    assert!(
+        untouched,
+        "an aborted fetch left a token or charged an attempt"
+    );
+    fixture.cleanup().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn renewed_claims_are_not_recovered_at_the_original_expiry() {
     for queue in [Queue::Orchestration, Queue::Worker] {
         let fixture = Fixture::enabled().await;
@@ -1000,6 +1250,384 @@ async fn disabled_producer_wakes_verify_only_consumer() {
     drop(producer);
     pool.close().await;
     fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn notification_upgrade_preserves_activation_and_limits_suppression_to_one_transaction() {
+    let pool = harness::raw_pool(&database_url()).await;
+    let schema = schema_name();
+    harness::migrate_through(&pool, &schema, 30).await;
+    sqlx::query(&format!(
+        "ALTER TABLE {schema}.worker_queue ENABLE TRIGGER trg_notify_worker_work"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let states = || {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT c.relname::text, t.tgname::text, t.tgenabled::text
+             FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+             WHERE c.relnamespace = $1::regnamespace AND NOT t.tgisinternal
+               AND t.tgname LIKE 'trg_notify_%' ORDER BY c.relname, t.tgname",
+        )
+        .bind(&schema)
+        .fetch_all(&pool)
+    };
+    let before = states().await.unwrap();
+    assert_eq!(before.len(), 6);
+    for (_, name, state) in &before {
+        assert_eq!(
+            state,
+            if name == "trg_notify_worker_work" {
+                "O"
+            } else {
+                "D"
+            }
+        );
+    }
+    let fixture = Fixture::with_schema(LongPollConfig::default(), schema.clone()).await;
+    assert_eq!(states().await.unwrap(), before);
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .unwrap();
+    listener
+        .listen(&fixture.channel(Queue::Worker).await)
+        .await
+        .unwrap();
+    // Use one connection for both commits. A skipped write, a leaked setting,
+    // or a trigger disabled by the upgrade must not look like recovery.
+    sqlx::raw_sql(&format!(
+        "BEGIN;
+         SET LOCAL duroxide_pg.suppress_notifications = 'on';
+         INSERT INTO {schema}.worker_queue (work_item, visible_at, created_at)
+             VALUES ('first', to_timestamp(1), now());
+         COMMIT;
+         INSERT INTO {schema}.worker_queue (work_item, visible_at, created_at)
+             VALUES ('second', to_timestamp(2), now());"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let wake = tokio::time::timeout(POLL, listener.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake.payload(), "2000");
+    let rows: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT work_item FROM {schema}.worker_queue ORDER BY id"
+    ))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, ["first", "second"]);
+    drop(listener);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_limit_in_a_user_trigger_is_not_retried() {
+    let fixture = Fixture::enabled().await;
+    let schema = &fixture.schema;
+    // The sequence advances even on rollback. Any retry would succeed and
+    // mask this error, whose SQLSTATE and text match the server's queue error.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION {schema}.reject_first_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'too many notifications in the NOTIFY queue' USING ERRCODE = '54000';
+         END $$;
+         CREATE TRIGGER reject_first_insert BEFORE INSERT ON {schema}.worker_queue
+         FOR EACH ROW WHEN (NEW.id = 1) EXECUTE FUNCTION {schema}.reject_first_insert();"
+    ))
+    .execute(&fixture.control)
+    .await
+    .unwrap();
+    let item = activity("limit", None, None);
+    let error = fixture
+        .provider
+        .enqueue_for_worker(item.clone())
+        .await
+        .unwrap_err();
+    assert!(!error.is_retryable());
+    assert!(error.message.contains("too many notifications"));
+    assert!(Queue::Worker
+        .fetch(&fixture.provider, Duration::ZERO)
+        .await
+        .is_none());
+    fixture.provider.enqueue_for_worker(item).await.unwrap();
+    assert!(Queue::Worker
+        .fetch(&fixture.provider, Duration::ZERO)
+        .await
+        .is_some());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a private pg_virtualenv with max_notify_queue_pages=64; see migrations/README.md"]
+async fn full_notification_queue_does_not_stop_queue_operations() -> anyhow::Result<()> {
+    use duroxide::providers::ProviderAdmin;
+    use sqlx::Connection;
+    use std::path::PathBuf;
+
+    // The queue is cluster-wide. Never use DATABASE_URL or rely on schema isolation here.
+    let root = PathBuf::from(std::env::var("PG_CLUSTER_CONF_ROOT")?);
+    let version = std::env::var("PGVERSION")?;
+    assert!(root
+        .join(&version)
+        .join("regress/.by_pg_virtualenv")
+        .is_file());
+    let port: u16 = std::env::var("PGPORT")?.parse()?;
+    let url = format!("postgresql://127.0.0.1:{port}/postgres");
+    let control = PgPool::connect(&url).await?;
+    let mut writer = control.acquire().await?;
+    let (data, pages): (String, String) = sqlx::query_as(
+        "SELECT current_setting('data_directory'), current_setting('max_notify_queue_pages')",
+    )
+    .fetch_one(&mut *writer)
+    .await?;
+    let expected = root
+        .parent()
+        .unwrap()
+        .join("data")
+        .join(version)
+        .join("regress");
+    assert_eq!(PathBuf::from(data), expected);
+    assert_eq!(pages, "64");
+
+    let schema = schema_name();
+    let mut config = ProviderConfig::url(url);
+    config.schema_name = Some(schema.clone());
+    config.long_poll.enabled = true;
+    let worker = PostgresProvider::new_with_config(config.clone()).await?;
+    config.long_poll.enabled = false;
+    config.migration_policy = MigrationPolicy::VerifyOnly;
+    let fixture = Fixture {
+        provider: Arc::new(PostgresProvider::new_with_config(config).await?),
+        control,
+        schema,
+    };
+
+    let mut listener = fixture.control.acquire().await?;
+    sqlx::query("LISTEN blocker")
+        .execute(&mut *listener)
+        .await?;
+    let pin = listener.begin().await?;
+    // These distinct notifications each need a page. Even the aborted batch
+    // occupies space until the listener releases its position.
+    let error = sqlx::query(
+        "SELECT pg_notify('blocker', repeat('x', current_setting('block_size')::int * 3 / 4) || i)
+         FROM generate_series(1, 66) AS i",
+    )
+    .execute(&mut *writer)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("54000")
+    );
+
+    for queue in [Queue::Orchestration, Queue::Worker] {
+        queue.enqueue(&fixture, "pinned", None).await;
+        let claim = queue.fetch(&worker, Duration::ZERO).await.unwrap();
+        assert_eq!(claim.attempt, 1);
+        match queue {
+            Queue::Orchestration => {
+                worker
+                    .renew_orchestration_item_lock(&claim.token, LOCK * 2)
+                    .await?;
+                let renewed = harness::read_lease(&fixture.control, &fixture.schema, "pinned")
+                    .await
+                    .unwrap();
+                assert_eq!(renewed.token, claim.token);
+                renewed.assert_queue_matches();
+                let remaining =
+                    renewed.locked_until - harness::database_now_ms(&fixture.control).await;
+                assert!(
+                    (55_000..=61_000).contains(&remaining),
+                    "renewal takes seconds: {remaining}ms left"
+                );
+            }
+            Queue::Worker => worker.renew_work_item_lock(&claim.token, LOCK * 2).await?,
+        }
+        queue.abandon(&worker, &claim.token, None).await;
+        let next = queue.fetch(&worker, Duration::ZERO).await.unwrap();
+        assert_eq!(next.attempt, 2);
+        queue.ack(&worker, &next.token).await;
+        assert!(queue.fetch(&worker, Duration::ZERO).await.is_none());
+    }
+
+    // Stall the suppressed attempt, not the one that aborts at commit.
+    // Rebinding the caller clock between attempts is not enough in this case.
+    let ready = harness::advisory_key();
+    let key = harness::advisory_key();
+    harness::install_pause_trigger_when(
+        &fixture.control,
+        &fixture.schema,
+        "orchestrator_queue",
+        "UPDATE OF attempt_count",
+        "NEW.instance_id = 'fallback-wait' AND \
+         current_setting('duroxide_pg.suppress_notifications', true) = 'on'",
+        ready,
+        key,
+    )
+    .await;
+    delay_final_publication(&fixture, true).await?;
+    let queue = Queue::Orchestration;
+    queue.enqueue(&fixture, "fallback-wait", None).await;
+    let mut gate = writer.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&mut *gate)
+        .await?;
+    let release = async {
+        harness::wait_for_advisory_holder(&fixture.control, ready).await;
+        tokio::time::sleep(Duration::from_millis(2250)).await;
+        gate.rollback().await
+    };
+    let fetch = queue.fetch_with_lock(&worker, Duration::from_secs(2), Duration::ZERO);
+    let (claim, released) =
+        harness::timed("fallback claim", async { tokio::join!(fetch, release) }).await;
+    released?;
+    let claim = claim.unwrap();
+    assert_eq!(claim.attempt, 1);
+    let lease = harness::read_lease(&fixture.control, &fixture.schema, "fallback-wait")
+        .await
+        .unwrap();
+    assert_eq!(lease.token, claim.token);
+    lease.assert_queue_matches();
+    assert!(lease.locked_until > harness::database_now_ms(&fixture.control).await);
+    queue.ack(&worker, &claim.token).await;
+    let publications: i64 = sqlx::query_scalar(&format!(
+        "SELECT last_value FROM {}.publications",
+        fixture.schema
+    ))
+    .fetch_one(&fixture.control)
+    .await?;
+    assert_eq!(
+        publications, 2,
+        "only the second suppressed claim can commit"
+    );
+
+    let session = SessionFetchConfig {
+        owner_id: "owner".into(),
+        lock_timeout: LOCK,
+    };
+    fixture
+        .provider
+        .enqueue_for_worker(activity("session", Some("s"), None))
+        .await?;
+    let (_, token, _) = worker
+        .fetch_work_item(LOCK, Duration::ZERO, Some(&session), &TagFilter::Any)
+        .await?
+        .unwrap();
+    assert_eq!(
+        worker
+            .renew_session_lock(&["owner"], LOCK * 2, LOCK)
+            .await?,
+        1
+    );
+    let result = WorkItem::ActivityCompleted {
+        instance: "session".into(),
+        execution_id: 1,
+        id: 1,
+        result: "done".into(),
+    };
+    worker.ack_work_item(&token, Some(result.clone())).await?;
+    let (turn, _, _) = worker
+        .fetch_orchestration_item(LOCK, Duration::ZERO, None)
+        .await?
+        .unwrap();
+    assert_eq!(turn.messages, vec![result]);
+    let deleted = worker
+        .delete_instances_atomic(&["session".into()], true)
+        .await?;
+    assert_eq!(deleted.queue_messages_deleted, 1);
+
+    // Pause this enqueue at the server, then stop polling it until the commit
+    // error is in the socket. Disconnect only that writer before the usage
+    // probe. Its one fallback must use a different connection.
+    {
+        let mut gate = writer.begin().await?;
+        sqlx::query(&format!(
+            "LOCK TABLE {}.worker_queue IN SHARE MODE",
+            fixture.schema
+        ))
+        .execute(&mut *gate)
+        .await?;
+        let enqueue = fixture
+            .provider
+            .enqueue_for_worker(activity("probe", None, None));
+        tokio::pin!(enqueue);
+        let blocked = async {
+            loop {
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "SELECT pid FROM pg_locks WHERE relation = $1::regclass AND NOT granted
+                       AND mode = 'RowExclusiveLock' AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(format!("{}.worker_queue", fixture.schema))
+                .fetch_optional(&mut *gate)
+                .await?;
+                if let Some(pid) = pid {
+                    return Ok::<_, sqlx::Error>(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let pid = tokio::select! {
+            result = &mut enqueue => panic!("enqueue bypassed the gate: {result:?}"),
+            pid = tokio::time::timeout(POLL, blocked) => pid??,
+        };
+        gate.rollback().await?;
+        tokio::time::timeout(POLL, async {
+            loop {
+                let killed: Option<bool> = sqlx::query_scalar(
+                    "SELECT pg_terminate_backend(pid, 3000) FROM pg_stat_activity
+                     WHERE pid = $1 AND state = 'idle' AND strpos(query, $2) > 0",
+                )
+                .bind(pid)
+                .bind(format!("{}.enqueue_worker_work", fixture.schema))
+                .fetch_optional(&mut *writer)
+                .await?;
+                if let Some(killed) = killed {
+                    assert!(killed);
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        tokio::time::timeout(POLL, enqueue).await??;
+        let rows: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {}.worker_queue WHERE instance_id = 'probe'",
+            fixture.schema
+        ))
+        .fetch_one(&mut *writer)
+        .await?;
+        assert_eq!(rows, 1);
+    }
+    let usage: f64 = sqlx::query_scalar("SELECT pg_notification_queue_usage()")
+        .fetch_one(&mut *writer)
+        .await?;
+    assert_eq!(usage, 1.0);
+
+    let pool = worker.pool().clone();
+    drop(worker);
+    pool.close().await;
+    pin.rollback().await?;
+    sqlx::query("UNLISTEN *").execute(&mut *listener).await?;
+    drop(listener);
+    drop(writer);
+    // Don't read usage here: that would clear the stale tail before the provider could.
+    let mut observer = sqlx::postgres::PgListener::connect_with(&fixture.control).await?;
+    observer
+        .listen(&fixture.channel(Queue::Worker).await)
+        .await?;
+    Queue::Worker.enqueue(&fixture, "recovered", None).await;
+    tokio::time::timeout(POLL, observer.recv()).await??;
+    drop(observer);
+    fixture.cleanup().await;
+    Ok(())
 }
 
 #[tokio::test]

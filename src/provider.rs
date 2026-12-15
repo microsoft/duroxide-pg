@@ -10,8 +10,10 @@ use duroxide::providers::{
     SystemMetrics, TagFilter, WorkItem,
 };
 use duroxide::{Event, EventKind, SystemStats};
-use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{postgres::PgPoolOptions, Error as SqlxError, PgPool};
+use sqlx::postgres::{
+    PgArguments, PgConnectOptions, PgDatabaseError, PgPoolOptions, PgRow, PgSslMode,
+};
+use sqlx::{Connection, Error as SqlxError, FromRow, PgPool, Postgres};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -98,6 +100,17 @@ pub(crate) fn classify_pg_sqlstate(code: Option<&str>, is_entra: bool) -> SqlSta
         Some("0A000") => SqlStateClass::Retryable, // cached plan invalidated
         _ => SqlStateClass::Permanent,
     }
+}
+
+type QueueQuery<'q, T> = sqlx::query::QueryAs<'q, Postgres, T, PgArguments>;
+
+// Other program limits also use 54000. Match the server routine rather
+// than the localized message or an application trigger's RAISE.
+fn notify_queue_full(error: &SqlxError) -> bool {
+    error
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<PgDatabaseError>())
+        .is_some_and(|pg| pg.code() == "54000" && pg.routine() == Some("PreCommit_Notify"))
 }
 
 fn deserialize_kv_snapshot(
@@ -620,6 +633,85 @@ impl PostgresProvider {
         &self.schema_name
     }
 
+    /// Run one stored procedure that can fire a notification trigger, even
+    /// for short-polling clients of a schema activated by another provider.
+    /// Rebind on each attempt so lease checks use the current time.
+    async fn queue_fetch_optional<'q, T>(
+        &self,
+        sql: &'q str,
+        bind: impl Fn(QueueQuery<'q, T>) -> QueueQuery<'q, T>,
+    ) -> Result<Option<T>, SqlxError>
+    where
+        T: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+    {
+        let mut conn = self.pool.acquire().await?;
+        let query = || bind(sqlx::query_as(sql));
+        for attempt in 0..2 {
+            // PreCommit_Notify proves the transaction rolled back. Never
+            // infer that from a connection error or an ambiguous commit.
+            match query().fetch_optional(&mut *conn).await {
+                Err(e) if notify_queue_full(&e) => {}
+                result => return result,
+            }
+
+            // This advances the tail, including past entries left by an
+            // oversized transaction if the second attempt also aborted.
+            let usage =
+                sqlx::query_scalar::<_, f64>("SELECT pg_catalog.pg_notification_queue_usage()")
+                    .fetch_one(&mut *conn)
+                    .await;
+            match usage {
+                Ok(fraction) => {
+                    let retry_with_notify = attempt == 0 && fraction < 1.0;
+                    warn!(
+                        target: "duroxide::providers::postgres",
+                        statement = sql, queue_usage = fraction, retry_with_notify,
+                        "PostgreSQL NOTIFY queue full at commit"
+                    );
+                    if retry_with_notify {
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        target: "duroxide::providers::postgres",
+                        statement = sql, %error,
+                        "NOTIFY usage probe failed; retrying without wakeups on another connection"
+                    );
+                    // Rollback was confirmed before this read-only probe.
+                    // Discard its connection before taking another pool slot.
+                    drop(conn.detach());
+                    conn = self.pool.acquire().await?;
+                }
+            }
+            break;
+        }
+
+        // Only omit this transaction's hints. Polling can discover committed
+        // work, and SET LOCAL cannot affect the next user of the connection.
+        let mut tx = conn.begin().await?;
+        sqlx::query("SET LOCAL duroxide_pg.suppress_notifications = 'on'")
+            .execute(&mut *tx)
+            .await?;
+        let result = query().fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    // SELECT of a scalar function always returns a row, including RETURNS VOID.
+    async fn queue_fetch_one<'q, T>(
+        &self,
+        sql: &'q str,
+        bind: impl Fn(QueueQuery<'q, T>) -> QueueQuery<'q, T>,
+    ) -> Result<T, SqlxError>
+    where
+        T: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+    {
+        self.queue_fetch_optional(sql, bind)
+            .await?
+            .ok_or(SqlxError::RowNotFound)
+    }
+
     /// Convert a sqlx error to a `ProviderError` with proper classification.
     ///
     /// SQLSTATE classification is delegated to the pure helper
@@ -1031,8 +1123,6 @@ impl PostgresProvider {
         };
 
         for attempt in 0..=MAX_RETRIES {
-            let now_ms = Self::now_millis();
-
             #[allow(clippy::type_complexity)]
             let result: Result<
                 Option<(
@@ -1047,21 +1137,31 @@ impl PostgresProvider {
                     serde_json::Value,
                 )>,
                 SqlxError,
-            > = sqlx::query_as(&format!(
-                "SELECT * FROM {}.fetch_orchestration_item($1, $2, $3, $4)",
-                self.schema_name
-            ))
-            .bind(now_ms)
-            .bind(lock_timeout_ms)
-            .bind(min_packed)
-            .bind(max_packed)
-            .fetch_optional(&*self.pool)
-            .await;
+            > = self
+                .queue_fetch_optional(
+                    &format!(
+                        "SELECT * FROM {}.fetch_orchestration_item($1, $2, $3, $4)",
+                        self.schema_name
+                    ),
+                    |q| {
+                        q.bind(Self::now_millis())
+                            .bind(lock_timeout_ms)
+                            .bind(min_packed)
+                            .bind(max_packed)
+                    },
+                )
+                .await;
 
             let row = match result {
                 Ok(r) => r,
                 Err(e) => {
-                    let provider_err = self.sqlx_to_provider_error("fetch_orchestration_item", e);
+                    let provider_err = match e {
+                        // Only fetch raises DX001 for a rolled-back lease publication.
+                        SqlxError::Database(db) if db.code().as_deref() == Some("DX001") => {
+                            ProviderError::retryable("fetch_orchestration_item", db.message())
+                        }
+                        e => self.sqlx_to_provider_error("fetch_orchestration_item", e),
+                    };
                     if provider_err.is_retryable() && attempt < MAX_RETRIES {
                         warn!(
                             target = "duroxide::providers::postgres",
@@ -1247,24 +1347,23 @@ impl PostgresProvider {
         // Convert TagFilter to SQL parameters
         let (tag_mode, tag_names) = Self::tag_filter_to_sql(tag_filter);
 
-        let row = match sqlx::query_as::<_, (String, String, i32)>(&format!(
-            "SELECT * FROM {}.fetch_work_item($1, $2, $3, $4, $5, $6)",
-            self.schema_name
-        ))
-        .bind(Self::now_millis())
-        .bind(lock_timeout_ms)
-        .bind(owner_id)
-        .bind(session_lock_timeout_ms)
-        .bind(&tag_names)
-        .bind(tag_mode)
-        .fetch_optional(&*self.pool)
-        .await
-        {
-            Ok(row) => row,
-            Err(e) => {
-                return Err(self.sqlx_to_provider_error("fetch_work_item", e));
-            }
-        };
+        let row = self
+            .queue_fetch_optional::<(String, String, i32)>(
+                &format!(
+                    "SELECT * FROM {}.fetch_work_item($1, $2, $3, $4, $5, $6)",
+                    self.schema_name
+                ),
+                |q| {
+                    q.bind(Self::now_millis())
+                        .bind(lock_timeout_ms)
+                        .bind(owner_id)
+                        .bind(session_lock_timeout_ms)
+                        .bind(&tag_names)
+                        .bind(tag_mode)
+                },
+            )
+            .await
+            .map_err(|e| self.sqlx_to_provider_error("fetch_work_item", e))?;
 
         let (work_item_json, lock_token, attempt_count) = match row {
             Some(row) => row,
@@ -1329,6 +1428,13 @@ impl Provider for PostgresProvider {
         poll_timeout: Duration,
         filter: Option<&DispatcherCapabilityFilter>,
     ) -> Result<Option<(OrchestrationItem, String, u32)>, ProviderError> {
+        if lock_timeout < Duration::from_millis(1) {
+            return Err(ProviderError::permanent(
+                "fetch_orchestration_item",
+                "lock_timeout must be at least 1 ms",
+            ));
+        }
+
         if filter.is_some_and(|filter| filter.supported_duroxide_versions.is_empty()) {
             return Ok(None);
         }
@@ -1476,21 +1582,24 @@ impl Provider for PostgresProvider {
         let cancelled_activities_json = serde_json::Value::Array(cancelled_activities_json);
 
         for attempt in 0..=MAX_RETRIES {
-            let now_ms = Self::now_millis();
-            let result = sqlx::query(&format!(
-                "SELECT {}.ack_orchestration_item($1, $2, $3, $4, $5, $6, $7, $8)",
-                self.schema_name
-            ))
-            .bind(lock_token)
-            .bind(now_ms)
-            .bind(execution_id as i64)
-            .bind(&history_delta_json)
-            .bind(&worker_items_json)
-            .bind(&orchestrator_items_json)
-            .bind(&metadata_json)
-            .bind(&cancelled_activities_json)
-            .execute(&*self.pool)
-            .await;
+            let result = self
+                .queue_fetch_one::<()>(
+                    &format!(
+                        "SELECT {}.ack_orchestration_item($1, $2, $3, $4, $5, $6, $7, $8)",
+                        self.schema_name
+                    ),
+                    |q| {
+                        q.bind(lock_token)
+                            .bind(Self::now_millis())
+                            .bind(execution_id as i64)
+                            .bind(&history_delta_json)
+                            .bind(&worker_items_json)
+                            .bind(&orchestrator_items_json)
+                            .bind(&metadata_json)
+                            .bind(&cancelled_activities_json)
+                    },
+                )
+                .await;
 
             match result {
                 Ok(_) => {
@@ -1559,18 +1668,22 @@ impl Provider for PostgresProvider {
         let now_ms = Self::now_millis();
         let delay_param: Option<i64> = delay.map(|d| d.as_millis() as i64);
 
-        let instance_id = match sqlx::query_scalar::<_, String>(&format!(
-            "SELECT {}.abandon_orchestration_item($1, $2, $3, $4)",
-            self.schema_name
-        ))
-        .bind(lock_token)
-        .bind(now_ms)
-        .bind(delay_param)
-        .bind(ignore_attempt)
-        .fetch_one(&*self.pool)
-        .await
+        let instance_id = match self
+            .queue_fetch_one::<(String,)>(
+                &format!(
+                    "SELECT {}.abandon_orchestration_item($1, $2, $3, $4)",
+                    self.schema_name
+                ),
+                |q| {
+                    q.bind(lock_token)
+                        .bind(now_ms)
+                        .bind(delay_param)
+                        .bind(ignore_attempt)
+                },
+            )
+            .await
         {
-            Ok(instance_id) => instance_id,
+            Ok((instance_id,)) => instance_id,
             Err(e) => {
                 if let SqlxError::Database(db_err) = &e {
                     if db_err.message().contains("Invalid lock token") {
@@ -1729,18 +1842,21 @@ impl Provider for PostgresProvider {
             _ => (None, None, None, None, None),
         };
 
-        sqlx::query(&format!(
-            "SELECT {}.enqueue_worker_work($1, $2, $3, $4, $5, $6, $7)",
-            self.schema_name
-        ))
-        .bind(work_item)
-        .bind(now_ms)
-        .bind(&instance_id)
-        .bind(execution_id)
-        .bind(activity_id)
-        .bind(&session_id)
-        .bind(&tag)
-        .execute(&*self.pool)
+        self.queue_fetch_one::<()>(
+            &format!(
+                "SELECT {}.enqueue_worker_work($1, $2, $3, $4, $5, $6, $7)",
+                self.schema_name
+            ),
+            |q| {
+                q.bind(&work_item)
+                    .bind(now_ms)
+                    .bind(&instance_id)
+                    .bind(execution_id)
+                    .bind(activity_id)
+                    .bind(&session_id)
+                    .bind(&tag)
+            },
+        )
         .await
         .map_err(|e| {
             error!(
@@ -1844,18 +1960,16 @@ impl Provider for PostgresProvider {
             ProviderError::permanent("ack_worker", format!("Failed to serialize completion: {e}"))
         })?;
 
-        let now_ms = Self::now_millis();
-
         // Call stored procedure to atomically delete worker item and enqueue completion
-        sqlx::query(&format!(
-            "SELECT {}.ack_worker($1, $2, $3, $4)",
-            self.schema_name
-        ))
-        .bind(token)
-        .bind(instance_id)
-        .bind(completion_json)
-        .bind(now_ms)
-        .execute(&*self.pool)
+        self.queue_fetch_one::<()>(
+            &format!("SELECT {}.ack_worker($1, $2, $3, $4)", self.schema_name),
+            |q| {
+                q.bind(token)
+                    .bind(instance_id)
+                    .bind(&completion_json)
+                    .bind(Self::now_millis())
+            },
+        )
         .await
         .map_err(|e| {
             if e.to_string().contains("Worker queue item not found") {
@@ -1895,21 +2009,18 @@ impl Provider for PostgresProvider {
     ) -> Result<(), ProviderError> {
         let start = std::time::Instant::now();
 
-        // Get current time from application for consistent time reference
-        let now_ms = Self::now_millis();
-
         // Convert Duration to seconds for the stored procedure
         let extend_secs = extend_for.as_secs() as i64;
 
-        match sqlx::query(&format!(
-            "SELECT {}.renew_work_item_lock($1, $2, $3)",
-            self.schema_name
-        ))
-        .bind(token)
-        .bind(now_ms)
-        .bind(extend_secs)
-        .execute(&*self.pool)
-        .await
+        match self
+            .queue_fetch_one::<()>(
+                &format!(
+                    "SELECT {}.renew_work_item_lock($1, $2, $3)",
+                    self.schema_name
+                ),
+                |q| q.bind(token).bind(Self::now_millis()).bind(extend_secs),
+            )
+            .await
         {
             Ok(_) => {
                 let duration_ms = start.elapsed().as_millis() as u64;
@@ -1954,16 +2065,20 @@ impl Provider for PostgresProvider {
         let now_ms = Self::now_millis();
         let delay_param: Option<i64> = delay.map(|d| d.as_millis() as i64);
 
-        match sqlx::query(&format!(
-            "SELECT {}.abandon_work_item($1, $2, $3, $4)",
-            self.schema_name
-        ))
-        .bind(token)
-        .bind(now_ms)
-        .bind(delay_param)
-        .bind(ignore_attempt)
-        .execute(&*self.pool)
-        .await
+        match self
+            .queue_fetch_one::<()>(
+                &format!(
+                    "SELECT {}.abandon_work_item($1, $2, $3, $4)",
+                    self.schema_name
+                ),
+                |q| {
+                    q.bind(token)
+                        .bind(now_ms)
+                        .bind(delay_param)
+                        .bind(ignore_attempt)
+                },
+            )
+            .await
         {
             Ok(_) => {
                 let duration_ms = start.elapsed().as_millis() as u64;
@@ -2022,18 +2137,15 @@ impl Provider for PostgresProvider {
         let extend_secs = extend_for.as_secs() as i64;
 
         for attempt in 0..=MAX_RETRIES {
-            // Get current time from application for consistent time reference
-            let now_ms = Self::now_millis();
-
-            let result = sqlx::query(&format!(
-                "SELECT {}.renew_orchestration_item_lock($1, $2, $3)",
-                self.schema_name
-            ))
-            .bind(token)
-            .bind(now_ms)
-            .bind(extend_secs)
-            .execute(&*self.pool)
-            .await;
+            let result = self
+                .queue_fetch_one::<()>(
+                    &format!(
+                        "SELECT {}.renew_orchestration_item_lock($1, $2, $3)",
+                        self.schema_name
+                    ),
+                    |q| q.bind(token).bind(Self::now_millis()).bind(extend_secs),
+                )
+                .await;
 
             match result {
                 Ok(_) => {
@@ -2169,17 +2281,20 @@ impl Provider for PostgresProvider {
         // Pass NULL for orchestration_name, orchestration_version, execution_id parameters
 
         // Call stored procedure to enqueue work
-        sqlx::query(&format!(
-            "SELECT {}.enqueue_orchestrator_work($1, $2, $3, $4, $5, $6)",
-            self.schema_name
-        ))
-        .bind(instance_id)
-        .bind(&work_item)
-        .bind(visible_at)
-        .bind::<Option<String>>(None) // orchestration_name - NULL
-        .bind::<Option<String>>(None) // orchestration_version - NULL
-        .bind::<Option<i64>>(None) // execution_id - NULL
-        .execute(&*self.pool)
+        self.queue_fetch_one::<()>(
+            &format!(
+                "SELECT {}.enqueue_orchestrator_work($1, $2, $3, $4, $5, $6)",
+                self.schema_name
+            ),
+            |q| {
+                q.bind(instance_id)
+                    .bind(&work_item)
+                    .bind(visible_at)
+                    .bind::<Option<String>>(None)
+                    .bind::<Option<String>>(None)
+                    .bind::<Option<i64>>(None)
+            },
+        )
         .await
         .map_err(|e| {
             error!(
@@ -2244,22 +2359,25 @@ impl Provider for PostgresProvider {
             return Ok(0);
         }
 
-        let now_ms = Self::now_millis();
         let extend_ms = extend_for.as_millis() as i64;
         let idle_timeout_ms = idle_timeout.as_millis() as i64;
         let owner_ids_vec: Vec<&str> = owner_ids.to_vec();
 
-        let result = sqlx::query_scalar::<_, i64>(&format!(
-            "SELECT {}.renew_session_lock($1, $2, $3, $4)",
-            self.schema_name
-        ))
-        .bind(&owner_ids_vec)
-        .bind(now_ms)
-        .bind(extend_ms)
-        .bind(idle_timeout_ms)
-        .fetch_one(&*self.pool)
-        .await
-        .map_err(|e| self.sqlx_to_provider_error("renew_session_lock", e))?;
+        let (result,) = self
+            .queue_fetch_one::<(i64,)>(
+                &format!(
+                    "SELECT {}.renew_session_lock($1, $2, $3, $4)",
+                    self.schema_name
+                ),
+                |q| {
+                    q.bind(&owner_ids_vec)
+                        .bind(Self::now_millis())
+                        .bind(extend_ms)
+                        .bind(idle_timeout_ms)
+                },
+            )
+            .await
+            .map_err(|e| self.sqlx_to_provider_error("renew_session_lock", e))?;
 
         debug!(
             target = "duroxide::providers::postgres",
@@ -2673,24 +2791,25 @@ impl ProviderAdmin for PostgresProvider {
             return Ok(DeleteInstanceResult::default());
         }
 
-        let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(&format!(
-            "SELECT * FROM {}.delete_instances_atomic($1, $2)",
-            self.schema_name
-        ))
-        .bind(ids)
-        .bind(force)
-        .fetch_optional(&*self.pool)
-        .await
-        .map_err(|e| {
-            let err_str = e.to_string();
-            if err_str.contains("is Running") {
-                ProviderError::permanent("delete_instances_atomic", err_str)
-            } else if err_str.contains("Orphan detected") {
-                ProviderError::permanent("delete_instances_atomic", err_str)
-            } else {
-                self.sqlx_to_provider_error("delete_instances_atomic", e)
-            }
-        })?;
+        let row: Option<(i64, i64, i64, i64)> = self
+            .queue_fetch_optional(
+                &format!(
+                    "SELECT * FROM {}.delete_instances_atomic($1, $2)",
+                    self.schema_name
+                ),
+                |q| q.bind(ids).bind(force),
+            )
+            .await
+            .map_err(|e| {
+                let err_str = e.to_string();
+                if err_str.contains("is Running") {
+                    ProviderError::permanent("delete_instances_atomic", err_str)
+                } else if err_str.contains("Orphan detected") {
+                    ProviderError::permanent("delete_instances_atomic", err_str)
+                } else {
+                    self.sqlx_to_provider_error("delete_instances_atomic", e)
+                }
+            })?;
 
         let (instances_deleted, executions_deleted, events_deleted, queue_messages_deleted) =
             row.unwrap_or((0, 0, 0, 0));

@@ -13,7 +13,7 @@
 //! advisory lock, so against abandon the row order is what prevents the
 //! deadlock.
 //!
-//! Each test pauses acknowledge or abandon after its queue change and starts
+//! The lock-order tests pause acknowledge or abandon after its queue change and start
 //! a renewal. Renewal must wait (on the advisory lock for acknowledge, on the
 //! queue rows for abandon) without holding the `instance_locks` row, and must
 //! fail as released once the other call commits. Both calls send the
@@ -202,4 +202,84 @@ async fn renewal_and_acknowledge_lock_rows_in_the_same_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn renewal_and_abandon_lock_rows_in_the_same_order() {
     renew_while_releasing(Release::Abandon).await;
+}
+
+/// A rolled-back abandon leaves the token in place. A SHARE lock can also
+/// block the write even after SELECT FOR UPDATE has locked both sets of rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_cannot_revive_a_lease_after_a_late_wait() {
+    use duroxide_pg::{PostgresProvider, ProviderConfig};
+
+    enum Blocker {
+        Abandon,
+        InstanceRow,
+        QueueWrite,
+    }
+
+    for notifications in [false, true] {
+        for blocker in [Blocker::Abandon, Blocker::InstanceRow, Blocker::QueueWrite] {
+            with_schema(move |schema| async move {
+                let url = database_url();
+                if notifications {
+                    let mut config = ProviderConfig::url(&url);
+                    config.schema_name = Some(schema.clone());
+                    config.long_poll.enabled = true;
+                    PostgresProvider::new_with_config(config)
+                        .await
+                        .expect("activate triggers");
+                }
+                let pool = raw_pool(&url).await;
+                let (_provider, instance, token) =
+                    fetch_new_instance(&schema, Duration::from_secs(4)).await;
+                let before = read_lease(&pool, &schema, &instance).await.unwrap();
+                let mut gate = pool.begin().await.unwrap();
+                match blocker {
+                    Blocker::Abandon => {
+                        sqlx::query(&format!(
+                            "SELECT {schema}.abandon_orchestration_item($1, $2, NULL, false)"
+                        ))
+                        .bind(&token)
+                        .bind(now_ms())
+                        .execute(&mut *gate)
+                        .await
+                        .unwrap();
+                    }
+                    Blocker::InstanceRow => {
+                        sqlx::query(&format!(
+                            "SELECT 1 FROM {schema}.instance_locks WHERE lock_token = $1 FOR UPDATE"
+                        ))
+                        .bind(&token)
+                        .fetch_one(&mut *gate)
+                        .await
+                        .unwrap();
+                    }
+                    Blocker::QueueWrite => {
+                        sqlx::query(&format!(
+                            "LOCK TABLE {schema}.orchestrator_queue IN SHARE MODE"
+                        ))
+                        .execute(&mut *gate)
+                        .await
+                        .unwrap();
+                    }
+                }
+                let renewal = spawn_sql_renewal(url, schema.clone(), token.clone(), 60);
+                wait_for_call_to_wait(&pool, &schema, "renew_orchestration_item_lock", false).await;
+                assert!(database_now_ms(&pool).await < before.locked_until);
+                timed(
+                    "lease expiry",
+                    sleep_until_database_time(&pool, before.locked_until),
+                )
+                .await;
+                timed("unblock renewal", gate.rollback()).await.unwrap();
+                let result = timed("renewal", renewal).await.unwrap();
+                assert_not_deadlock_victim("renewal", &result);
+                assert_lease_gone(result);
+                let after = read_lease(&pool, &schema, &instance).await.unwrap();
+                assert_eq!(after.token, token);
+                assert_eq!(after.locked_until, before.locked_until);
+                assert_eq!(after.queue, before.queue);
+            })
+            .await;
+        }
+    }
 }

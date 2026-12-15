@@ -291,12 +291,72 @@ long-poll migration as `0027` must be recreated before using this sequence.
 Do not delete migration records or apply this draft over such a database that
 contains data you need to preserve.
 
+## Notification queue recovery (migration 0031)
+
+`0031` replaces the shared trigger function without enabling or disabling any
+triggers. Run `ApplyAll` before starting upgraded `VerifyOnly` providers.
+Older binaries cannot restart against a ledger containing `0031`.
+
+PostgreSQL checks notification capacity at commit, after the trigger returns.
+Only SQLSTATE `54000` from `PreCommit_Notify` starts recovery. Reading
+`pg_notification_queue_usage()` advances the queue tail. If space is available,
+the provider retries once with notifications. If the queue stays full, fills
+again, or the usage check fails, it makes one final attempt with a transaction-local
+setting that suppresses only the provider's wakeups. A failed read-only probe
+causes the provider to discard that connection before acquiring one for the
+final attempt. A lost write or commit response does not establish rollback
+and does not trigger this recovery. The stored procedure and its lock checks
+still run.
+
+The queue is shared across the PostgreSQL cluster. If warnings persist, check
+the server logs for a listener holding up cleanup. Once it catches up or
+disconnects, `SELECT pg_catalog.pg_notification_queue_usage();` can clear a
+stale tail. The returned fraction is the usage *after* cleanup.
+
+## Orchestration lease timing (migration 0032)
+
+Waiting for an instance row, another queued message or a history read could
+consume a new lease before the dispatcher received it. Fetch now locks and
+counts the messages, buffers the payload, then assigns the same deadline to
+the instance and exactly those messages. On a notification-enabled schema
+only the final deadline generates a wakeup. Messages that arrive while the
+payload is loading remain available for a later turn.
+
+After the final write, fetch checks the deadline again against the same
+caller-adjusted clock. If the lease has expired, SQLSTATE `DX001` aborts the
+claim, including the attempt increment and any pending notifications. The
+provider uses its existing fetch retry budget (at most three retries), then
+returns a retryable error. The check cannot cover subsequent commit or
+network delays.
+
+Renewal must not revive an expired lease. It locks the queue rows before the
+instance row, checks ownership and expiry after the waits, and rolls back
+both writes if the original lease expired during an update. The extension
+is still in seconds and cannot shorten the lease.
+
+`0032` replaces both procedures in place without changing their signatures
+or enabling notifications. The timing fixes apply to short and long polling.
+Run `ApplyAll` through `0032` before starting upgraded `VerifyOnly` clients.
+Older binaries reject the new ledger entry on restart.
+
+## Testing long polling
+
 The provider validation harness can exercise either mode:
 
 ```sh
 cargo nextest run --test postgres_provider_test
 DUROXIDE_PG_TEST_LONG_POLL=true cargo nextest run --test postgres_provider_test
 cargo nextest run --test long_poll_tests
+```
+
+The queue-full regression deliberately exhausts a tiny notification queue.
+It requires a disposable PostgreSQL 17+ cluster created by `pg_virtualenv`
+and does not use `DATABASE_URL`:
+
+```sh
+pg_virtualenv -t -v 17 -o max_notify_queue_pages=64 \
+  cargo nextest run --test long_poll_tests --run-ignored ignored-only \
+  -E 'test(=full_notification_queue_does_not_stop_queue_operations)'
 ```
 
 The ignored two-phase-commit test additionally requires a disposable PostgreSQL

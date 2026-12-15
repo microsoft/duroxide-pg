@@ -247,6 +247,13 @@ the schema's triggers. Transactions writing those queues or session leases canno
 not support preparing transactions that emit notifications. Schemas that have
 not opted in retain their existing transaction behavior.
 
+If PostgreSQL aborts a commit because the notification queue is full, the
+provider tries to reclaim space. If notifications still cannot be queued,
+it retries the operation without wakeups for that transaction only. Work
+can then wait until the next poll or notification refresh. This recovery
+also applies to short-polling providers on an activated schema, but not to
+direct SQL callers. See [migration 0031](migrations/README.md#notification-queue-recovery-migration-0031).
+
 PostgreSQL serializes transactions that emit notifications through a
 server-wide lock held until commit completes. Slow WAL flushes or synchronous
 replication waits can therefore delay other notification writers, even in
