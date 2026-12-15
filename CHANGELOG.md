@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   charging an attempt or sending a notification. A renewal that waits past the
   original expiry fails without changing either deadline. Migration `0032`
   applies these fixes whether notifications are enabled or disabled.
+- `fetch_orchestration_item` now returns a permanent error before polling if
+  `lock_timeout` is less than 1 ms. A zero `poll_timeout` still lets callers
+  fetch without waiting for new work.
 
 ## [0.2.0] - 2026-11-20
 

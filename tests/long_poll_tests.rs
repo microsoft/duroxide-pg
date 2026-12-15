@@ -8,6 +8,7 @@ use duroxide::providers::{
     WorkItem,
 };
 use duroxide_pg::{LongPollConfig, MigrationPolicy, PostgresProvider, ProviderConfig};
+use futures_util::FutureExt;
 use sqlx::postgres::{types::Oid, PgPoolOptions};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -367,6 +368,35 @@ async fn default_and_zero_timeout_preserve_short_polling() {
         }
         fixture.cleanup().await;
     }
+}
+
+#[tokio::test]
+async fn orchestration_fetch_rejects_leases_shorter_than_one_millisecond() {
+    let fixture = Fixture::enabled().await;
+    assert!(fixture
+        .provider
+        .fetch_orchestration_item(Duration::from_millis(1), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .is_none());
+
+    Queue::Orchestration
+        .enqueue(&fixture, "short-lease", None)
+        .await;
+    for (lease, poll) in [
+        (Duration::ZERO, Duration::ZERO),
+        (Duration::from_nanos(999_999), POLL),
+    ] {
+        let error = fixture
+            .provider
+            .fetch_orchestration_item(lease, poll, None)
+            .now_or_never()
+            .expect("invalid lease must fail before database I/O or polling")
+            .unwrap_err();
+        assert!(!error.is_retryable(), "{error}");
+        assert!(error.message.contains("lock_timeout"), "{error}");
+    }
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

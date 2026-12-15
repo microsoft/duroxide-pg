@@ -1428,6 +1428,13 @@ impl Provider for PostgresProvider {
         poll_timeout: Duration,
         filter: Option<&DispatcherCapabilityFilter>,
     ) -> Result<Option<(OrchestrationItem, String, u32)>, ProviderError> {
+        if lock_timeout < Duration::from_millis(1) {
+            return Err(ProviderError::permanent(
+                "fetch_orchestration_item",
+                "lock_timeout must be at least 1 ms",
+            ));
+        }
+
         if filter.is_some_and(|filter| filter.supported_duroxide_versions.is_empty()) {
             return Ok(None);
         }
